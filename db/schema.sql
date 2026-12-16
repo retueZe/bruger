@@ -1,0 +1,66 @@
+CREATE TABLE client (
+    id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
+    name TEXT NOT NULL,
+    audience TEXT[] NOT NULL DEFAULT '{}',
+    hashed_secrets BYTEA[] NOT NULL DEFAULT '{}',
+    redirect_uri TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE "user" (
+    id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
+    encrypted_data BYTEA NOT NULL,
+    encrypted_dek BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE credential (
+    id BYTEA PRIMARY KEY CHECK (octet_length(id) BETWEEN 1 AND 1023),
+    user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    method TEXT NOT NULL,
+    public_key BYTEA NOT NULL,
+    sign_count BIGINT NOT NULL CHECK (sign_count BETWEEN 0 AND 4294967295),
+    backup_eligible BOOLEAN NOT NULL,
+    backed_up BOOLEAN NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    last_used_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE user_session (
+    id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
+    user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    client_id BYTEA NOT NULL REFERENCES client (id) ON DELETE CASCADE,
+    hashed_refresh_token BYTEA NOT NULL UNIQUE CHECK (octet_length(hashed_refresh_token) = 32),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE authorization_code (
+    hashed_value BYTEA PRIMARY KEY CHECK (octet_length(hashed_value) = 32),
+    user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    client_id BYTEA NOT NULL REFERENCES client (id) ON DELETE CASCADE,
+    user_session_id BYTEA CHECK (octet_length(user_session_id) = 12),
+    encrypted_data BYTEA NOT NULL,
+    encrypted_dek BYTEA NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE TABLE authorization_session (
+    hashed_id BYTEA PRIMARY KEY CHECK (octet_length(hashed_id) = 32),
+    encrypted_data BYTEA NOT NULL,
+    encrypted_dek BYTEA NOT NULL,
+    email_encrypted_data BYTEA,
+    email_encrypted_dek BYTEA,
+    user_id BYTEA CHECK (octet_length(user_id) = 12),
+    hashed_email_code BYTEA CHECK (octet_length(hashed_email_code) = 32),
+    email_code_activation_attempt_count BIGINT NOT NULL DEFAULT 0 CHECK (email_code_activation_attempt_count BETWEEN 0 AND 4294967295),
+    authenticator_challenge BYTEA NOT NULL CHECK (octet_length(authenticator_challenge) = 32),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    CHECK ((email_encrypted_data IS NULL) = (email_encrypted_dek IS NULL))
+);
+
+CREATE UNIQUE INDEX authorization_session_hashed_email_code_key
+    ON authorization_session (hashed_email_code)
+    WHERE hashed_email_code IS NOT NULL;

@@ -1,0 +1,316 @@
+package app
+
+import (
+	"bruger/domain/entities"
+	"bruger/domain/valueobjects"
+	"bruger/ports"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"time"
+)
+
+var (
+	ErrTokenInvalidClient        = errors.New("token service: invalid client")
+	ErrTokenCodeNotFound         = errors.New("token service: authorization code not found")
+	ErrTokenCodeExpired          = errors.New("token service: authorization code expired")
+	ErrTokenCodeRedeemed         = errors.New("token service: authorization code already redeemed, session revoked")
+	ErrTokenRedirectUriMismatch  = errors.New("token service: redirect URI mismatch")
+	ErrTokenCodeVerifierMismatch = errors.New("token service: code verifier mismatch")
+	ErrTokenUserNotFound         = errors.New("token service: user not found")
+	ErrTokenSessionNotFound      = errors.New("token service: user session not found")
+	ErrTokenSessionExpired       = errors.New("token service: user session expired")
+)
+
+type ExchangeCodeParams struct {
+	Client       ClientCredentials
+	Code         *valueobjects.RandomToken
+	RedirectUri  string
+	CodeVerifier string
+}
+
+type RefreshParams struct {
+	Client       ClientCredentials
+	RefreshToken *valueobjects.RandomToken
+}
+
+const (
+	accessTokenType = "at+jwt"
+	idTokenType     = "JWT"
+)
+
+var jwtEncoding = base64.RawURLEncoding
+
+type TokenLifetimes struct {
+	AccessToken      time.Duration
+	IdToken          time.Duration
+	RefreshTokenIdle time.Duration
+	SessionMax       time.Duration
+}
+
+type TokenSet struct {
+	AccessToken  string
+	IdToken      string
+	RefreshToken valueobjects.RandomToken
+	ExpiresIn    time.Duration
+}
+
+type TokenService struct {
+	dbClient     ports.DbClient
+	random       ports.Random
+	timeProvider ports.TimeProvider
+	signer       ports.TokenSigner
+	issuer       string
+	lifetimes    TokenLifetimes
+}
+
+func NewTokenService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, signer ports.TokenSigner, issuer string, lifetimes TokenLifetimes) *TokenService {
+	return &TokenService{dbClient, random, timeProvider, signer, issuer, lifetimes}
+}
+
+func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (*TokenSet, error) {
+	now := s.timeProvider.Now()
+	var tokens *TokenSet
+	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {
+		client, err := authenticateClient(ctx, conn, p.Client)
+		if err != nil {
+			return err
+		}
+		if client == nil {
+			return ErrTokenInvalidClient
+		}
+		if p.Code == nil {
+			return ErrTokenCodeNotFound
+		}
+		hashedCode := sha256.Sum256(p.Code[:])
+		code, err := conn.AuthorizationCode().Get(ctx, hashedCode)
+		if err != nil {
+			return err
+		}
+		if code == nil || code.ClientId != client.Id {
+			return ErrTokenCodeNotFound
+		}
+		if code.IsRedeemed() {
+			return revokeUserSession(ctx, conn, *code.UserSessionId, ErrTokenCodeRedeemed)
+		}
+		if code.IsExpired(now) {
+			return ErrTokenCodeExpired
+		}
+		if p.RedirectUri != client.RedirectUri {
+			return ErrTokenRedirectUriMismatch
+		}
+		if !code.MatchesCodeVerifier(p.CodeVerifier) {
+			return ErrTokenCodeVerifierMismatch
+		}
+		user, err := conn.User().Get(ctx, code.UserId)
+		if err != nil {
+			return err
+		}
+		if user == nil {
+			return ErrTokenUserNotFound
+		}
+
+		tokens, err = s.sign(ctx, client, user, code.Nonce, now)
+		if err != nil {
+			return err
+		}
+		for range 5 {
+			refreshToken := s.random.GenerateToken()
+			session := &entities.UserSession{
+				Id:                 valueobjects.UserSessionId(s.random.GenerateId()),
+				UserId:             user.Id,
+				ClientId:           client.Id,
+				HashedRefreshToken: sha256.Sum256(refreshToken[:]),
+				CreatedAt:          now,
+			}
+			session.ExpiresAt = session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
+			err = conn.Transact(ctx, func(tx ports.Transaction) {
+				tx.AuthorizationCode().Redeem(hashedCode, session.Id, now)
+				tx.UserSession().Create(session)
+			})
+			if err == nil {
+				tokens.RefreshToken = refreshToken
+				return nil
+			}
+			if !errors.Is(err, ports.ErrTransactionFailed) {
+				return err
+			}
+			current, err := conn.AuthorizationCode().Get(ctx, hashedCode)
+			if err != nil {
+				return err
+			}
+			if current == nil {
+				return ErrTokenCodeNotFound
+			}
+			if current.IsRedeemed() {
+				return revokeUserSession(ctx, conn, *current.UserSessionId, ErrTokenCodeRedeemed)
+			}
+		}
+		return ports.ErrTransactionOutOfRetries
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet, error) {
+	now := s.timeProvider.Now()
+	var tokens *TokenSet
+	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {
+		client, err := authenticateClient(ctx, conn, p.Client)
+		if err != nil {
+			return err
+		}
+		if client == nil {
+			return ErrTokenInvalidClient
+		}
+		if p.RefreshToken == nil {
+			return ErrTokenSessionNotFound
+		}
+		hashedRefreshToken := sha256.Sum256(p.RefreshToken[:])
+		session, err := conn.UserSession().Get(ctx, hashedRefreshToken)
+		if err != nil {
+			return err
+		}
+		if session == nil || session.ClientId != client.Id {
+			return ErrTokenSessionNotFound
+		}
+		if session.IsExpired(now) {
+			return ErrTokenSessionExpired
+		}
+		user, err := conn.User().Get(ctx, session.UserId)
+		if err != nil {
+			return err
+		}
+		if user == nil {
+			return revokeUserSession(ctx, conn, session.Id, ErrTokenUserNotFound)
+		}
+
+		tokens, err = s.sign(ctx, client, user, "", now)
+		if err != nil {
+			return err
+		}
+		next := s.random.GenerateToken()
+		expiresAt := session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
+		err = conn.Transact(ctx, func(tx ports.Transaction) {
+			tx.UserSession().Extend(session.Id, hashedRefreshToken, sha256.Sum256(next[:]), expiresAt)
+		})
+		if errors.Is(err, ports.ErrTransactionFailed) {
+			return ErrTokenSessionNotFound
+		}
+		if err != nil {
+			return err
+		}
+		tokens.RefreshToken = next
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func revokeUserSession(ctx context.Context, conn ports.DbConnection, id valueobjects.UserSessionId, cause error) error {
+	err := conn.Transact(ctx, func(tx ports.Transaction) {
+		tx.UserSession().Delete(id)
+	})
+	if err != nil {
+		return err
+	}
+	return cause
+}
+
+type jwtHeader struct {
+	Algorithm string `json:"alg"`
+	KeyId     string `json:"kid"`
+	Type      string `json:"typ"`
+}
+
+type accessTokenClaims struct {
+	Issuer   string `json:"iss"`
+	Subject  string `json:"sub"`
+	Audience any    `json:"aud"`
+	ClientId string `json:"client_id"`
+	IssuedAt int64  `json:"iat"`
+	Expires  int64  `json:"exp"`
+	Id       string `json:"jti"`
+}
+
+type idTokenClaims struct {
+	Issuer        string `json:"iss"`
+	Subject       string `json:"sub"`
+	Audience      string `json:"aud"`
+	IssuedAt      int64  `json:"iat"`
+	Expires       int64  `json:"exp"`
+	Nonce         string `json:"nonce,omitempty"`
+	Email         string `json:"email"`
+	EmailVerified bool   `json:"email_verified"`
+}
+
+func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *entities.User, nonce string, now time.Time) (*TokenSet, error) {
+	subject := jwtEncoding.EncodeToString(user.Id[:])
+	clientId := jwtEncoding.EncodeToString(client.Id[:])
+	jwtId := s.random.GenerateToken()
+
+	accessToken, err := s.signJwt(ctx, accessTokenType, accessTokenClaims{
+		Issuer:   s.issuer,
+		Subject:  subject,
+		Audience: accessTokenAudience(client, clientId),
+		ClientId: clientId,
+		IssuedAt: now.Unix(),
+		Expires:  now.Add(s.lifetimes.AccessToken).Unix(),
+		Id:       jwtEncoding.EncodeToString(jwtId[:]),
+	})
+	if err != nil {
+		return nil, err
+	}
+	idToken, err := s.signJwt(ctx, idTokenType, idTokenClaims{
+		Issuer:        s.issuer,
+		Subject:       subject,
+		Audience:      clientId,
+		IssuedAt:      now.Unix(),
+		Expires:       now.Add(s.lifetimes.IdToken).Unix(),
+		Nonce:         nonce,
+		Email:         user.Email,
+		EmailVerified: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &TokenSet{
+		AccessToken: accessToken,
+		IdToken:     idToken,
+		ExpiresIn:   s.lifetimes.AccessToken,
+	}, nil
+}
+
+func (s *TokenService) signJwt(ctx context.Context, typ string, claims any) (string, error) {
+	header, err := json.Marshal(jwtHeader{Algorithm: s.signer.Algorithm(), KeyId: s.signer.KeyId(), Type: typ})
+	if err != nil {
+		return "", err
+	}
+	payload, err := json.Marshal(claims)
+	if err != nil {
+		return "", err
+	}
+	signingInput := jwtEncoding.EncodeToString(header) + "." + jwtEncoding.EncodeToString(payload)
+	signature, err := s.signer.Sign(ctx, []byte(signingInput))
+	if err != nil {
+		return "", err
+	}
+	return signingInput + "." + jwtEncoding.EncodeToString(signature), nil
+}
+
+func accessTokenAudience(client *entities.Client, clientId string) any {
+	switch len(client.Audience) {
+	case 0:
+		return clientId
+	case 1:
+		return client.Audience[0]
+	default:
+		return client.Audience
+	}
+}

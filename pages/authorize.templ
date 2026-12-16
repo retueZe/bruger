@@ -1,0 +1,59 @@
+package pages
+
+import (
+	"bruger/components"
+	"bruger/layouts"
+	"bruger/utils"
+	"strconv"
+)
+
+type AuthorizeProps struct {
+	Brand      string
+	ClientName string
+	RpId       string
+	Challenge  string
+}
+
+type EmailFormProps struct {
+	Email string
+	Sent  bool
+	Error string
+}
+
+templ Authorize(props AuthorizeProps) {
+	@layouts.DefaultLayout(props.Brand, "Authorize", "authorize") {
+		<h1>Sign in to { props.ClientName }</h1>
+		<section>
+			<p class="muted">New here? Enter your email and we'll send you a link to create a passkey.</p>
+			@EmailForm(EmailFormProps{})
+		</section>
+		<p class="divider">or</p>
+		<section>
+			<p class="muted">Already have a passkey? Use it to sign in.</p>
+			@components.PasskeyForm(components.PasskeyProps{
+				Ceremony:  components.PasskeyCeremonyGet,
+				Label:     "Use passkey",
+				RpId:      props.RpId,
+				Challenge: props.Challenge,
+			})
+		</section>
+	}
+}
+
+templ EmailForm(props EmailFormProps) {
+	<form class="email-form" hx-post="/email" hx-swap="outerHTML" hx-disabled-elt="find button">
+		if props.Sent {
+			<p class="email-sent" role="status">We sent a link to <strong>{ props.Email }</strong>. Open it in this browser to create your passkey.</p>
+		}
+		<label for="email">Email</label>
+		<input id="email" name="email" type="email" autocomplete="email" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required value={ props.Email }/>
+		@components.Button("secondary", templ.Attributes{"type": "submit"}) {
+			if props.Sent {
+				Send again
+			} else {
+				Send verification email
+			}
+		}
+		<p class="form-error" role="alert">{ props.Error }</p>
+	</form>
+}

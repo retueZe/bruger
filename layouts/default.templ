@@ -1,0 +1,28 @@
+package layouts
+
+const htmxConfig = `{"includeIndicatorStyles":false,"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"...","swap":false,"error":true}]}`
+
+templ DefaultLayout(brand string, title string, name string) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="htmx-config" content={ htmxConfig }/>
+			<title>{ brand + " — " + title }</title>
+			<link rel="stylesheet" href="/static/layouts/default.css"/>
+			<link rel="stylesheet" href="/static/components.css"/>
+			<link rel="stylesheet" href={ "/static/pages/" + name + ".css" }/>
+		</head>
+		<body>
+			<main class="card">
+				<p class="brand">{ brand }</p>
+				{ children... }
+			</main>
+			<script src="/static/lib/htmx.min.js"></script>
+			<script src="/static/layouts/default.js"></script>
+			<script src="/static/components.js"></script>
+			<script src={ "/static/pages/" + name + ".js" }></script>
+		</body>
+	</html>
+}

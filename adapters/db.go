@@ -1,0 +1,710 @@
+package adapters
+
+import (
+	"bruger/domain/entities"
+	"bruger/domain/valueobjects"
+	"bruger/ports"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+var _ ports.DbClient = (*YsqlClient)(nil)
+
+type YsqlClient struct {
+	pool *pgxpool.Pool
+	kms  ports.KmsClient
+}
+
+func NewYsqlClient(pool *pgxpool.Pool, kms ports.KmsClient) *YsqlClient {
+	return &YsqlClient{pool, kms}
+}
+
+func (c *YsqlClient) Connect(ctx context.Context, cb func(conn ports.DbConnection) error) error {
+	return c.pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
+		return cb(&ysqlConnection{conn, c.kms})
+	})
+}
+
+type ysqlConnection struct {
+	conn *pgxpool.Conn
+	kms  ports.KmsClient
+}
+
+func (c *ysqlConnection) Client() ports.ClientReadRepository {
+	return clientReadRepository{c}
+}
+
+func (c *ysqlConnection) User() ports.UserReadRepository {
+	return userReadRepository{c}
+}
+
+func (c *ysqlConnection) Credential() ports.CredentialReadRepository {
+	return credentialReadRepository{c}
+}
+
+func (c *ysqlConnection) UserSession() ports.UserSessionReadRepository {
+	return userSessionReadRepository{c}
+}
+
+func (c *ysqlConnection) AuthorizationCode() ports.AuthorizationCodeReadRepository {
+	return authorizationCodeReadRepository{c}
+}
+
+func (c *ysqlConnection) AuthorizationSession() ports.AuthorizationSessionReadRepository {
+	return authorizationSessionReadRepository{c}
+}
+
+func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) error {
+	t := &ysqlTransaction{kms: c.kms}
+	cb(t)
+	if len(t.ops) == 0 {
+		return nil
+	}
+
+	stmts := make([]statement, len(t.ops))
+	for i, op := range t.ops {
+		s, err := op(ctx)
+		if err != nil {
+			return err
+		}
+		stmts[i] = s
+	}
+
+	tx, err := c.conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	batch := &pgx.Batch{}
+	for _, s := range stmts {
+		batch.Queue(s.sql, s.args...)
+	}
+	results := tx.SendBatch(ctx, batch)
+	err = checkResults(results, stmts)
+	if closeErr := results.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return transactionError(err)
+	}
+	return transactionError(tx.Commit(ctx))
+}
+
+func (c *ysqlConnection) get(ctx context.Context, sql string, args []any, dest ...any) (bool, error) {
+	err := c.conn.QueryRow(ctx, sql, args...).Scan(dest...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+type statement struct {
+	sql        string
+	args       []any
+	mustAffect bool
+}
+
+type operation func(ctx context.Context) (statement, error)
+
+func checkResults(results pgx.BatchResults, stmts []statement) error {
+	for _, s := range stmts {
+		tag, err := results.Exec()
+		if err != nil {
+			return err
+		}
+		if s.mustAffect && tag.RowsAffected() == 0 {
+			return ports.ErrTransactionFailed
+		}
+	}
+	return nil
+}
+
+func transactionError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505", "40001", "40P01":
+			return fmt.Errorf("%w: %w", ports.ErrTransactionFailed, err)
+		}
+	}
+	return err
+}
+
+type ysqlTransaction struct {
+	kms ports.KmsClient
+	ops []operation
+}
+
+func (t *ysqlTransaction) add(s statement) {
+	t.ops = append(t.ops, func(context.Context) (statement, error) {
+		return s, nil
+	})
+}
+
+func (t *ysqlTransaction) addFunc(op operation) {
+	t.ops = append(t.ops, op)
+}
+
+func (t *ysqlTransaction) User() ports.UserWriteRepository {
+	return userWriteRepository{t}
+}
+
+func (t *ysqlTransaction) Credential() ports.CredentialWriteRepository {
+	return credentialWriteRepository{t}
+}
+
+func (t *ysqlTransaction) UserSession() ports.UserSessionWriteRepository {
+	return userSessionWriteRepository{t}
+}
+
+func (t *ysqlTransaction) AuthorizationCode() ports.AuthorizationCodeWriteRepository {
+	return authorizationCodeWriteRepository{t}
+}
+
+func (t *ysqlTransaction) AuthorizationSession() ports.AuthorizationSessionWriteRepository {
+	return authorizationSessionWriteRepository{t}
+}
+
+type clientReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r clientReadRepository) Get(ctx context.Context, id valueobjects.ClientId) (*entities.Client, error) {
+	var (
+		name, redirectUri string
+		audience          []string
+		hashedSecrets     [][]byte
+		createdAt         time.Time
+	)
+	found, err := r.c.get(ctx,
+		`SELECT name, audience, hashed_secrets, redirect_uri, created_at FROM client WHERE id = $1`,
+		[]any{id[:]},
+		&name, &audience, &hashedSecrets, &redirectUri, &createdAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	client := &entities.Client{
+		Id:            id,
+		Name:          name,
+		Audience:      audience,
+		HashedSecrets: make([]valueobjects.Sha256Hash, len(hashedSecrets)),
+		RedirectUri:   redirectUri,
+		CreatedAt:     createdAt,
+	}
+	for i, hashedSecret := range hashedSecrets {
+		if err := copyExact(client.HashedSecrets[i][:], hashedSecret); err != nil {
+			return nil, err
+		}
+	}
+	return client, nil
+}
+
+type userData struct {
+	Email string `json:"email"`
+}
+
+func userAad(id valueobjects.UserId) []byte {
+	return associatedData("user", "encrypted_data", id[:])
+}
+
+type userReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r userReadRepository) Get(ctx context.Context, id valueobjects.UserId) (*entities.User, error) {
+	var (
+		env       envelope
+		createdAt time.Time
+	)
+	found, err := r.c.get(ctx,
+		`SELECT encrypted_data, encrypted_dek, created_at FROM "user" WHERE id = $1`,
+		[]any{id[:]},
+		&env.encryptedData, &env.encryptedDek, &createdAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	var data userData
+	if err := openEnvelope(ctx, r.c.kms, userAad(id), env, &data); err != nil {
+		return nil, err
+	}
+	return &entities.User{Id: id, Email: data.Email, CreatedAt: createdAt}, nil
+}
+
+type userWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r userWriteRepository) Create(item *entities.User) {
+	user := *item
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, userAad(user.Id), userData{Email: user.Email})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:  `INSERT INTO "user" (id, encrypted_data, encrypted_dek, created_at) VALUES ($1, $2, $3, $4)`,
+			args: []any{user.Id[:], env.encryptedData, env.encryptedDek, user.CreatedAt},
+		}, nil
+	})
+}
+
+type credentialReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r credentialReadRepository) Get(ctx context.Context, id []byte) (*entities.Credential, error) {
+	var (
+		userId, publicKey        []byte
+		method                   string
+		signCount                int64
+		backupEligible, backedUp bool
+		createdAt, lastUsedAt    time.Time
+	)
+	found, err := r.c.get(ctx,
+		`SELECT user_id, method, public_key, sign_count, backup_eligible, backed_up, created_at, last_used_at FROM credential WHERE id = $1`,
+		[]any{id},
+		&userId, &method, &publicKey, &signCount, &backupEligible, &backedUp, &createdAt, &lastUsedAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	credential := &entities.Credential{
+		Id:             id,
+		PublicKey:      publicKey,
+		BackupEligible: backupEligible,
+		BackedUp:       backedUp,
+		CreatedAt:      createdAt,
+		LastUsedAt:     lastUsedAt,
+	}
+	if err := copyExact(credential.UserId[:], userId); err != nil {
+		return nil, err
+	}
+	if credential.Method, err = parsePasskeyMethod(method); err != nil {
+		return nil, err
+	}
+	if credential.SignCount, err = toUint32(signCount); err != nil {
+		return nil, err
+	}
+	return credential, nil
+}
+
+type credentialWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r credentialWriteRepository) Create(item *entities.Credential) {
+	credential := *item
+	r.t.add(statement{
+		sql: `INSERT INTO credential (id, user_id, method, public_key, sign_count, backup_eligible, backed_up, created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		args: []any{
+			credential.Id, credential.UserId[:], string(credential.Method), credential.PublicKey,
+			int64(credential.SignCount), credential.BackupEligible, credential.BackedUp,
+			credential.CreatedAt, credential.LastUsedAt,
+		},
+	})
+}
+
+func (r credentialWriteRepository) RecordAssertion(item *entities.Credential) {
+	credential := *item
+	r.t.add(statement{
+		sql:        `UPDATE credential SET sign_count = $2, backed_up = $3, last_used_at = $4 WHERE id = $1 AND (sign_count < $2 OR (sign_count = 0 AND $2 = 0))`,
+		args:       []any{credential.Id, int64(credential.SignCount), credential.BackedUp, credential.LastUsedAt},
+		mustAffect: true,
+	})
+}
+
+type userSessionReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r userSessionReadRepository) Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error) {
+	var (
+		id, userId, clientId []byte
+		createdAt, expiresAt time.Time
+	)
+	found, err := r.c.get(ctx,
+		`SELECT id, user_id, client_id, created_at, expires_at FROM user_session WHERE hashed_refresh_token = $1`,
+		[]any{hashedRefreshToken[:]},
+		&id, &userId, &clientId, &createdAt, &expiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	session := &entities.UserSession{HashedRefreshToken: hashedRefreshToken, CreatedAt: createdAt, ExpiresAt: expiresAt}
+	if err := errors.Join(
+		copyExact(session.Id[:], id),
+		copyExact(session.UserId[:], userId),
+		copyExact(session.ClientId[:], clientId),
+	); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+type userSessionWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r userSessionWriteRepository) Create(item *entities.UserSession) {
+	session := *item
+	r.t.add(statement{
+		sql: `INSERT INTO user_session (id, user_id, client_id, hashed_refresh_token, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		args: []any{
+			session.Id[:], session.UserId[:], session.ClientId[:], session.HashedRefreshToken[:],
+			session.CreatedAt, session.ExpiresAt,
+		},
+	})
+}
+
+func (r userSessionWriteRepository) Extend(id valueobjects.UserSessionId, oldHashedRefreshToken valueobjects.Sha256Hash, newHashedRefreshToken valueobjects.Sha256Hash, expiresAt time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE user_session SET hashed_refresh_token = $3, expires_at = $4 WHERE id = $1 AND hashed_refresh_token = $2`,
+		args:       []any{id[:], oldHashedRefreshToken[:], newHashedRefreshToken[:], expiresAt},
+		mustAffect: true,
+	})
+}
+
+func (r userSessionWriteRepository) Delete(id valueobjects.UserSessionId) {
+	r.t.add(statement{
+		sql:  `DELETE FROM user_session WHERE id = $1`,
+		args: []any{id[:]},
+	})
+}
+
+type authorizationCodeData struct {
+	CodeChallenge []byte `json:"code_challenge"`
+	Nonce         string `json:"nonce"`
+}
+
+func authorizationCodeAad(hashedValue valueobjects.Sha256Hash) []byte {
+	return associatedData("authorization_code", "encrypted_data", hashedValue[:])
+}
+
+type authorizationCodeReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r authorizationCodeReadRepository) Get(ctx context.Context, hashedValue valueobjects.Sha256Hash) (*entities.AuthorizationCode, error) {
+	var (
+		userId, clientId, userSessionId []byte
+		createdAt, expiresAt            time.Time
+		env                             envelope
+	)
+	found, err := r.c.get(ctx,
+		`SELECT user_id, client_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek FROM authorization_code WHERE hashed_value = $1`,
+		[]any{hashedValue[:]},
+		&userId, &clientId, &userSessionId, &createdAt, &expiresAt, &env.encryptedData, &env.encryptedDek,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	code := &entities.AuthorizationCode{HashedValue: hashedValue, CreatedAt: createdAt, ExpiresAt: expiresAt}
+	if err := errors.Join(
+		copyExact(code.UserId[:], userId),
+		copyExact(code.ClientId[:], clientId),
+	); err != nil {
+		return nil, err
+	}
+	if code.UserSessionId, err = optionalUserSessionId(userSessionId); err != nil {
+		return nil, err
+	}
+	var data authorizationCodeData
+	if err := openEnvelope(ctx, r.c.kms, authorizationCodeAad(hashedValue), env, &data); err != nil {
+		return nil, err
+	}
+	code.Nonce = data.Nonce
+	if err := copyExact(code.CodeChallenge[:], data.CodeChallenge); err != nil {
+		return nil, err
+	}
+	return code, nil
+}
+
+type authorizationCodeWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r authorizationCodeWriteRepository) Create(item *entities.AuthorizationCode) {
+	code := *item
+	userSessionId := userSessionIdBytes(code.UserSessionId)
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, authorizationCodeAad(code.HashedValue), authorizationCodeData{
+			CodeChallenge: code.CodeChallenge[:],
+			Nonce:         code.Nonce,
+		})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql: `INSERT INTO authorization_code (hashed_value, user_id, client_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			args: []any{
+				code.HashedValue[:], code.UserId[:], code.ClientId[:], userSessionId,
+				code.CreatedAt, code.ExpiresAt, env.encryptedData, env.encryptedDek,
+			},
+		}, nil
+	})
+}
+
+func (r authorizationCodeWriteRepository) Redeem(hashedValue valueobjects.Sha256Hash, userSessionId valueobjects.UserSessionId, now time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE authorization_code SET user_session_id = $2 WHERE hashed_value = $1 AND user_session_id IS NULL AND expires_at >= $3`,
+		args:       []any{hashedValue[:], userSessionId[:], now},
+		mustAffect: true,
+	})
+}
+
+type authorizationSessionData struct {
+	ClientId      []byte `json:"client_id"`
+	State         string `json:"state"`
+	Nonce         string `json:"nonce"`
+	CodeChallenge []byte `json:"code_challenge"`
+}
+
+type authorizationSessionEmailData struct {
+	Email string `json:"email"`
+}
+
+func authorizationSessionAad(hashedId valueobjects.Sha256Hash) []byte {
+	return associatedData("authorization_session", "encrypted_data", hashedId[:])
+}
+
+func authorizationSessionEmailAad(hashedId valueobjects.Sha256Hash) []byte {
+	return associatedData("authorization_session", "email_encrypted_data", hashedId[:])
+}
+
+const selectAuthorizationSession = `SELECT hashed_id, encrypted_data, encrypted_dek, email_encrypted_data, email_encrypted_dek, user_id, hashed_email_code, email_code_activation_attempt_count, authenticator_challenge, created_at, expires_at FROM authorization_session`
+
+type authorizationSessionReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r authorizationSessionReadRepository) Get(ctx context.Context, hashedId valueobjects.Sha256Hash) (*entities.AuthorizationSession, error) {
+	return r.get(ctx, selectAuthorizationSession+` WHERE hashed_id = $1`, hashedId[:])
+}
+
+func (r authorizationSessionReadRepository) GetByHashedEmailCode(ctx context.Context, hashedEmailCode valueobjects.Sha256Hash) (*entities.AuthorizationSession, error) {
+	return r.get(ctx, selectAuthorizationSession+` WHERE hashed_email_code = $1`, hashedEmailCode[:])
+}
+
+func (r authorizationSessionReadRepository) get(ctx context.Context, sql string, key []byte) (*entities.AuthorizationSession, error) {
+	var (
+		hashedId, userId, hashedEmailCode, authenticatorChallenge []byte
+		env, emailEnv                                             envelope
+		attemptCount                                              int64
+		createdAt, expiresAt                                      time.Time
+	)
+	found, err := r.c.get(ctx, sql, []any{key},
+		&hashedId, &env.encryptedData, &env.encryptedDek, &emailEnv.encryptedData, &emailEnv.encryptedDek,
+		&userId, &hashedEmailCode, &attemptCount, &authenticatorChallenge, &createdAt, &expiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	session := &entities.AuthorizationSession{CreatedAt: createdAt, ExpiresAt: expiresAt}
+	if err := errors.Join(
+		copyExact(session.HashedId[:], hashedId),
+		copyExact(session.AuthenticatorChallenge[:], authenticatorChallenge),
+	); err != nil {
+		return nil, err
+	}
+	if session.UserId, err = optionalUserId(userId); err != nil {
+		return nil, err
+	}
+	if session.HashedEmailCode, err = optionalSha256Hash(hashedEmailCode); err != nil {
+		return nil, err
+	}
+	if session.EmailCodeActivationAttemptCount, err = toUint32(attemptCount); err != nil {
+		return nil, err
+	}
+
+	var data authorizationSessionData
+	if err := openEnvelope(ctx, r.c.kms, authorizationSessionAad(session.HashedId), env, &data); err != nil {
+		return nil, err
+	}
+	session.State = data.State
+	session.Nonce = data.Nonce
+	if err := errors.Join(
+		copyExact(session.ClientId[:], data.ClientId),
+		copyExact(session.CodeChallenge[:], data.CodeChallenge),
+	); err != nil {
+		return nil, err
+	}
+
+	if !emailEnv.isEmpty() {
+		var emailData authorizationSessionEmailData
+		if err := openEnvelope(ctx, r.c.kms, authorizationSessionEmailAad(session.HashedId), emailEnv, &emailData); err != nil {
+			return nil, err
+		}
+		session.Email = &emailData.Email
+	}
+	return session, nil
+}
+
+type authorizationSessionWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r authorizationSessionWriteRepository) Create(item *entities.AuthorizationSession) {
+	session := *item
+	var email *string
+	if session.Email != nil {
+		value := *session.Email
+		email = &value
+	}
+	userId := userIdBytes(session.UserId)
+	hashedEmailCode := sha256HashBytes(session.HashedEmailCode)
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, authorizationSessionAad(session.HashedId), authorizationSessionData{
+			ClientId:      session.ClientId[:],
+			State:         session.State,
+			Nonce:         session.Nonce,
+			CodeChallenge: session.CodeChallenge[:],
+		})
+		if err != nil {
+			return statement{}, err
+		}
+		var emailEnv envelope
+		if email != nil {
+			emailEnv, err = sealEnvelope(ctx, r.t.kms, authorizationSessionEmailAad(session.HashedId), authorizationSessionEmailData{Email: *email})
+			if err != nil {
+				return statement{}, err
+			}
+		}
+		return statement{
+			sql: `INSERT INTO authorization_session (hashed_id, encrypted_data, encrypted_dek, email_encrypted_data, email_encrypted_dek, user_id, hashed_email_code, email_code_activation_attempt_count, authenticator_challenge, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+			args: []any{
+				session.HashedId[:], env.encryptedData, env.encryptedDek, emailEnv.encryptedData, emailEnv.encryptedDek,
+				userId, hashedEmailCode, int64(session.EmailCodeActivationAttemptCount), session.AuthenticatorChallenge[:],
+				session.CreatedAt, session.ExpiresAt,
+			},
+		}, nil
+	})
+}
+
+func (r authorizationSessionWriteRepository) Delete(hashedId valueobjects.Sha256Hash) {
+	r.t.add(statement{
+		sql:        `DELETE FROM authorization_session WHERE hashed_id = $1`,
+		args:       []any{hashedId[:]},
+		mustAffect: true,
+	})
+}
+
+func (r authorizationSessionWriteRepository) IncreaseEmailCodeActivationAttemptCount(hashedCode valueobjects.Sha256Hash, maxCount uint32, now time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE authorization_session SET email_code_activation_attempt_count = email_code_activation_attempt_count + 1 WHERE hashed_email_code = $1 AND email_code_activation_attempt_count < $2 AND expires_at >= $3`,
+		args:       []any{hashedCode[:], int64(maxCount), now},
+		mustAffect: true,
+	})
+}
+
+func (r authorizationSessionWriteRepository) ActivateEmailCode(hashedCode valueobjects.Sha256Hash, userId valueobjects.UserId, authChallenge valueobjects.Challenge, maxCount uint32, now time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE authorization_session SET user_id = $2, authenticator_challenge = $3 WHERE hashed_email_code = $1 AND user_id IS NULL AND email_code_activation_attempt_count < $4 AND expires_at >= $5`,
+		args:       []any{hashedCode[:], userId[:], authChallenge[:], int64(maxCount), now},
+		mustAffect: true,
+	})
+}
+
+func (r authorizationSessionWriteRepository) UpdateEmail(hashedId valueobjects.Sha256Hash, email string, hashedCode valueobjects.Sha256Hash, now time.Time) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, authorizationSessionEmailAad(hashedId), authorizationSessionEmailData{Email: email})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:        `UPDATE authorization_session SET email_encrypted_data = $2, email_encrypted_dek = $3, hashed_email_code = $4, email_code_activation_attempt_count = 0 WHERE hashed_id = $1 AND user_id IS NULL AND expires_at >= $5`,
+			args:       []any{hashedId[:], env.encryptedData, env.encryptedDek, hashedCode[:], now},
+			mustAffect: true,
+		}, nil
+	})
+}
+
+func parsePasskeyMethod(s string) (valueobjects.PasskeyMethod, error) {
+	for _, m := range valueobjects.PasskeyMethods() {
+		if string(m) == s {
+			return m, nil
+		}
+	}
+	return "", fmt.Errorf("unknown passkey method %q", s)
+}
+
+func toUint32(v int64) (uint32, error) {
+	if v < 0 || v > math.MaxUint32 {
+		return 0, fmt.Errorf("value %d is out of uint32 range", v)
+	}
+	return uint32(v), nil
+}
+
+func copyExact(dst, src []byte) error {
+	if len(src) != len(dst) {
+		return fmt.Errorf("got %d bytes, want %d", len(src), len(dst))
+	}
+	copy(dst, src)
+	return nil
+}
+
+func optionalUserId(src []byte) (*valueobjects.UserId, error) {
+	if src == nil {
+		return nil, nil
+	}
+	var id valueobjects.UserId
+	if err := copyExact(id[:], src); err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+func optionalUserSessionId(src []byte) (*valueobjects.UserSessionId, error) {
+	if src == nil {
+		return nil, nil
+	}
+	var id valueobjects.UserSessionId
+	if err := copyExact(id[:], src); err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+func optionalSha256Hash(src []byte) (*valueobjects.Sha256Hash, error) {
+	if src == nil {
+		return nil, nil
+	}
+	var hash valueobjects.Sha256Hash
+	if err := copyExact(hash[:], src); err != nil {
+		return nil, err
+	}
+	return &hash, nil
+}
+
+func userIdBytes(id *valueobjects.UserId) []byte {
+	if id == nil {
+		return nil
+	}
+	value := *id
+	return value[:]
+}
+
+func userSessionIdBytes(id *valueobjects.UserSessionId) []byte {
+	if id == nil {
+		return nil
+	}
+	value := *id
+	return value[:]
+}
+
+func sha256HashBytes(hash *valueobjects.Sha256Hash) []byte {
+	if hash == nil {
+		return nil
+	}
+	value := *hash
+	return value[:]
+}

@@ -1,0 +1,338 @@
+//go:generate go tool templ generate
+//go:generate go run build.go
+
+package main
+
+import (
+	"bruger/adapters"
+	"bruger/app"
+	"bruger/controllers"
+	"bruger/ports"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"net/mail"
+	"net/smtp"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
+	if err != nil {
+		log.Fatal("loading certificate error: ", err)
+	}
+
+	s, err := loadSettings()
+	if err != nil {
+		log.Fatal("loading settings error: ", err)
+	}
+	deps, err := newDependencies(s)
+	if err != nil {
+		log.Fatal("initializing dependencies error: ", err)
+	}
+	defer deps.close()
+
+	sv := &http.Server{
+		Addr:              s.listenAddr,
+		Handler:           newRouter(s, deps),
+		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{cert}},
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	errc := make(chan error, 1)
+	go func() {
+		errc <- sv.ListenAndServeTLS("", "")
+	}()
+	log.Printf("listening on %s for %s", sv.Addr, strings.Join(cert.Leaf.DNSNames, ", "))
+
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt)
+
+	select {
+	case err := <-errc:
+		log.Fatal("server failed: ", err)
+	case <-c:
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := sv.Shutdown(ctx); err != nil {
+		log.Fatal("shutdown error: ", err)
+	}
+	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal("server error: ", err)
+	}
+}
+
+type settings struct {
+	listenAddr            string
+	origin                string
+	rpId                  string
+	brandName             string
+	emailFrom             mail.Address
+	databaseUrl           string
+	kmsDataKeyId          string
+	kmsSigningKeyId       string
+	tokenSigningAlgorithm string
+	tokenKeyId            string
+	smtpAddr              string
+	smtpUsername          string
+	smtpPassword          string
+	smtpStartTls          bool
+}
+
+func loadSettings() (settings, error) {
+	var missing []string
+	required := func(name string) string {
+		value := os.Getenv(name)
+		if value == "" {
+			missing = append(missing, name)
+		}
+		return value
+	}
+	s := settings{
+		listenAddr:            required("LISTEN_ADDR"),
+		origin:                required("ORIGIN"),
+		rpId:                  required("RP_ID"),
+		brandName:             required("BRAND_NAME"),
+		databaseUrl:           required("DATABASE_URL"),
+		kmsDataKeyId:          required("KMS_DATA_KEY_ID"),
+		kmsSigningKeyId:       required("KMS_SIGNING_KEY_ID"),
+		tokenSigningAlgorithm: optional("TOKEN_SIGNING_ALGORITHM", adapters.TokenAlgorithmEs256),
+		tokenKeyId:            required("TOKEN_KEY_ID"),
+		smtpAddr:              required("SMTP_ADDR"),
+		smtpUsername:          os.Getenv("SMTP_USERNAME"),
+		smtpPassword:          os.Getenv("SMTP_PASSWORD"),
+	}
+	emailFrom := required("EMAIL_FROM")
+	if len(missing) > 0 {
+		return settings{}, fmt.Errorf("missing environment variables: %s", strings.Join(missing, ", "))
+	}
+	if _, _, err := net.SplitHostPort(s.listenAddr); err != nil {
+		return settings{}, fmt.Errorf("LISTEN_ADDR: %w", err)
+	}
+	originHost, err := validateOrigin(s.origin)
+	if err != nil {
+		return settings{}, fmt.Errorf("ORIGIN: %w", err)
+	}
+	if !isDomainName(s.rpId) {
+		return settings{}, errors.New("RP_ID: must be a lowercase domain name")
+	}
+	if originHost != s.rpId && !strings.HasSuffix(originHost, "."+s.rpId) {
+		return settings{}, fmt.Errorf("RP_ID: %s is not %s or its subdomain", originHost, s.rpId)
+	}
+	if !isDisplayText(s.brandName) {
+		return settings{}, errors.New("BRAND_NAME: must be printable text without surrounding spaces")
+	}
+	from, err := mail.ParseAddress(emailFrom)
+	if err != nil {
+		return settings{}, fmt.Errorf("EMAIL_FROM: %w", err)
+	}
+	s.emailFrom = *from
+	startTls, err := strconv.ParseBool(optional("SMTP_STARTTLS", "true"))
+	if err != nil {
+		return settings{}, fmt.Errorf("SMTP_STARTTLS: %w", err)
+	}
+	s.smtpStartTls = startTls
+	return s, nil
+}
+
+func optional(name, fallback string) string {
+	if value := os.Getenv(name); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func validateOrigin(origin string) (string, error) {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return "", err
+	}
+	if u.Scheme != "https" {
+		return "", errors.New("scheme must be https")
+	}
+	host := strings.ToLower(u.Hostname())
+	if !isDomainName(host) {
+		return "", errors.New("host must be a domain name")
+	}
+	canonical := "https://" + host
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return "", errors.New("port is out of range")
+		}
+		if n != 443 {
+			canonical += ":" + strconv.Itoa(n)
+		}
+	}
+	if origin != canonical {
+		return "", fmt.Errorf("must be written as %s", canonical)
+	}
+	return host, nil
+}
+
+func isDomainName(name string) bool {
+	if len(name) > 253 || net.ParseIP(name) != nil {
+		return false
+	}
+	for label := range strings.SplitSeq(name, ".") {
+		if len(label) < 1 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isDisplayText(s string) bool {
+	if s == "" || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+type dependencies struct {
+	dbClient     ports.DbClient
+	emailClient  ports.EmailClient
+	random       ports.Random
+	timeProvider ports.TimeProvider
+	tokenSigner  ports.TokenSigner
+	close        func()
+}
+
+func newDependencies(s settings) (*dependencies, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	pool, err := pgxpool.New(ctx, s.databaseUrl)
+	if err != nil {
+		return nil, fmt.Errorf("creating database pool: %w", err)
+	}
+	deps, err := newDependenciesWithPool(ctx, s, pool)
+	if err != nil {
+		pool.Close()
+		return nil, err
+	}
+	return deps, nil
+}
+
+func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool) (*dependencies, error) {
+	if err := pool.Ping(ctx); err != nil {
+		return nil, fmt.Errorf("connecting to database: %w", err)
+	}
+
+	awsConfig, err := config.LoadDefaultConfig(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("loading AWS configuration: %w", err)
+	}
+	kmsApi := kms.NewFromConfig(awsConfig)
+	timeProvider := adapters.NewSystemTimeProvider()
+
+	kmsClient, err := adapters.NewAwsKmsClient(kmsApi, s.kmsDataKeyId, timeProvider, adapters.DekCacheLimits{
+		MaxAge:     5 * time.Minute,
+		MaxUses:    1 << 20,
+		MaxEntries: 10_000,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := kmsClient.GenerateDek(ctx); err != nil {
+		return nil, fmt.Errorf("generating data key with %s: %w", s.kmsDataKeyId, err)
+	}
+
+	tokenSigner, err := adapters.NewAwsKmsTokenSigner(kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tokenSigner.Sign(ctx, []byte("startup")); err != nil {
+		return nil, fmt.Errorf("signing with %s: %w", s.kmsSigningKeyId, err)
+	}
+
+	emailClient, err := newEmailClient(s)
+	if err != nil {
+		return nil, err
+	}
+
+	return &dependencies{
+		dbClient:     adapters.NewYsqlClient(pool, kmsClient),
+		emailClient:  emailClient,
+		random:       adapters.NewCryptoRandom(),
+		timeProvider: timeProvider,
+		tokenSigner:  tokenSigner,
+		close:        pool.Close,
+	}, nil
+}
+
+func newEmailClient(s settings) (*adapters.SmtpEmailClient, error) {
+	host, _, err := net.SplitHostPort(s.smtpAddr)
+	if err != nil {
+		return nil, fmt.Errorf("SMTP_ADDR: %w", err)
+	}
+	var auth smtp.Auth
+	if s.smtpUsername != "" {
+		auth = smtp.PlainAuth("", s.smtpUsername, s.smtpPassword, host)
+	}
+	var tlsConfig *tls.Config
+	if s.smtpStartTls {
+		tlsConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
+	}
+	return adapters.NewSmtpEmailClient(s.smtpAddr, auth, tlsConfig), nil
+}
+
+func newRouter(s settings, deps *dependencies) http.Handler {
+	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
+	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
+	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute)
+	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create")
+	tokenService := app.NewTokenService(deps.dbClient, deps.random, deps.timeProvider, deps.tokenSigner, s.origin, app.TokenLifetimes{
+		AccessToken:      10 * time.Minute,
+		IdToken:          10 * time.Minute,
+		RefreshTokenIdle: 30 * 24 * time.Hour,
+		SessionMax:       90 * 24 * time.Hour,
+	})
+	revokeService := app.NewRevokeService(deps.dbClient)
+
+	authorizeController := controllers.NewAuthorizeController(authorizeService, s.rpId, s.brandName)
+	createController := controllers.NewCreateController(createService, s.rpId, s.brandName)
+	passkeyController := controllers.NewPasskeyController(loginService)
+	emailController := controllers.NewEmailController(emailService)
+	tokenController := controllers.NewTokenController(tokenService, s.brandName)
+	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /authorize", authorizeController.Get)
+	mux.HandleFunc("POST /email", emailController.Post)
+	mux.HandleFunc("GET /create", createController.Get)
+	mux.HandleFunc("POST /login", passkeyController.Handle)
+	mux.HandleFunc("POST /token", tokenController.Post)
+	mux.HandleFunc("POST /revoke", revokeController.Post)
+	return mux
+}

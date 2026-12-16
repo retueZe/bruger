@@ -1,0 +1,14 @@
+INSERT INTO client (id, name, audience, hashed_secrets, redirect_uri, created_at)
+VALUES (
+    convert_to('local-client', 'UTF8'),
+    'Local test client',
+    ARRAY['https://test-api.bruger.test'],
+    ARRAY[sha256(convert_to('local-secret', 'UTF8'))],
+    'https://bruger.test:8000/callback',
+    now()
+)
+ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    audience = EXCLUDED.audience,
+    hashed_secrets = EXCLUDED.hashed_secrets,
+    redirect_uri = EXCLUDED.redirect_uri;

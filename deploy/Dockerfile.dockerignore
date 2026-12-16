@@ -1,0 +1,9 @@
+.git
+.claude
+.vscode
+**/.env
+*.pem
+build
+**/*_templ.go
+deploy
+!deploy/init.sh

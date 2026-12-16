@@ -1,0 +1,39 @@
+package pages
+
+import (
+	"bruger/components"
+	"bruger/layouts"
+)
+
+type CreateProps struct {
+	Brand      string
+	Email      string
+	RpId       string
+	Challenge  string
+	UserId     string
+	Algorithms string
+}
+
+templ Create(props CreateProps) {
+	@layouts.DefaultLayout(props.Brand, "Create user", "create") {
+		<h1>Create your passkey</h1>
+		<p class="muted">{ props.Email } is verified. Create a passkey on this device to finish.</p>
+		@components.PasskeyForm(components.PasskeyProps{
+			Ceremony:   components.PasskeyCeremonyCreate,
+			Label:      "Create passkey",
+			RpId:       props.RpId,
+			Challenge:  props.Challenge,
+			UserId:     props.UserId,
+			UserName:   props.Email,
+			Algorithms: props.Algorithms,
+			RpName:     props.Brand,
+		})
+	}
+}
+
+templ CreateError(brand string, message string) {
+	@layouts.DefaultLayout(brand, "Create user", "create") {
+		<h1>Create your passkey</h1>
+		<p class="form-error" role="alert">{ message }</p>
+	}
+}
