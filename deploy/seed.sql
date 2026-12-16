@@ -4,7 +4,7 @@ VALUES (
     'Local test client',
     ARRAY['https://test-api.bruger.test'],
     ARRAY[sha256(convert_to('local-secret', 'UTF8'))],
-    'https://bruger.test:8000/callback',
+    'https://test.bruger.test:9000/callback',
     now()
 )
 ON CONFLICT (id) DO UPDATE SET
