@@ -57,7 +57,7 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 
 		emailCode = s.random.GenerateToken()
 		hashedEmailCode := sha256.Sum256(emailCode[:])
-		err = conn.Transact(ctx, func(tx ports.Transaction) {
+		_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 			tx.AuthorizationSession().UpdateEmail(hashedSessionId, email, hashedEmailCode, now)
 		})
 		return err

@@ -100,7 +100,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 		for range 5 {
 			code = s.random.GenerateToken()
 			hashedCode := sha256.Sum256(code[:])
-			err = conn.Transact(ctx, func(tx ports.Transaction) {
+			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationSession().Delete(session.HashedId)
 				if newUser != nil {
 					tx.User().Create(newUser)

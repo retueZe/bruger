@@ -64,3 +64,9 @@ CREATE TABLE authorization_session (
 CREATE UNIQUE INDEX authorization_session_hashed_email_code_key
     ON authorization_session (hashed_email_code)
     WHERE hashed_email_code IS NOT NULL;
+
+CREATE INDEX user_session_expires_at_idx ON user_session (expires_at ASC);
+
+CREATE INDEX authorization_code_expires_at_idx ON authorization_code (expires_at ASC);
+
+CREATE INDEX authorization_session_expires_at_idx ON authorization_session (expires_at ASC);

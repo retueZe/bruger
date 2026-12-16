@@ -67,7 +67,7 @@ func (s *CreateService) Create(ctx context.Context, sessionId valueobjects.Autho
 			userId := valueobjects.UserId(s.random.GenerateId())
 			emailSession.UserId = &userId
 			emailSession.AuthenticatorChallenge = s.random.GenerateChallenge()
-			err = conn.Transact(ctx, func(tx ports.Transaction) {
+			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationSession().ActivateEmailCode(hashedEmailCode, userId, emailSession.AuthenticatorChallenge, s.maxEmailCodeActivationAttemptCount, now)
 			})
 			return err
@@ -81,7 +81,7 @@ func (s *CreateService) Create(ctx context.Context, sessionId valueobjects.Autho
 			if errors.Is(err, ports.ErrTransactionFailed) {
 				err0 = err
 			} else {
-				err0 = conn.Transact(ctx, func(tx ports.Transaction) {
+				_, err0 = conn.Transact(ctx, func(tx ports.Transaction) {
 					tx.AuthorizationSession().IncreaseEmailCodeActivationAttemptCount(hashedEmailCode, s.maxEmailCodeActivationAttemptCount, now)
 				})
 			}

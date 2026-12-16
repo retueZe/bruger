@@ -72,7 +72,7 @@ func (s *AuthorizeService) AuthorizeBody(ctx context.Context, params AuthorizeBo
 			sessionId = valueobjects.AuthorizationSessionId(s.random.GenerateToken())
 			hashedSessionId := sha256.Sum256(sessionId[:])
 			authChallenge = s.random.GenerateChallenge()
-			err := conn.Transact(ctx, func(tx ports.Transaction) {
+			_, err := conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationSession().Create(&entities.AuthorizationSession{
 					HashedId:               hashedSessionId,
 					ClientId:               params.Client.Id,

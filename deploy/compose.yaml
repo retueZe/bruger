@@ -12,6 +12,8 @@ x-keys: &keys
   KMS_SIGNING_KEY_ID: 00000000-0000-4000-8000-000000000002
   TOKEN_KEY_ID: local-es256-1
 
+x-database-url: &database-url postgres://yugabyte@yugabytedb:5433/yugabyte?sslmode=disable
+
 services:
   yugabytedb:
     image: yugabytedb/yugabyte:2025.2.9.1-b3
@@ -89,7 +91,7 @@ services:
       RP_ID: bruger.test
       BRAND_NAME: Bruger
       EMAIL_FROM: ${EMAIL_FROM:-Bruger <no-reply@bruger.test>}
-      DATABASE_URL: postgres://yugabyte@yugabytedb:5433/yugabyte?sslmode=disable
+      DATABASE_URL: *database-url
       SMTP_ADDR: ${SMTP_ADDR:-mailpit:1025}
       SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
@@ -97,6 +99,27 @@ services:
     volumes:
       - ./cert.pem:/app/cert.pem:ro
       - ./key.pem:/app/key.pem:ro
+
+  cleanup:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: cleanup
+    container_name: bruger-cleanup
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: *database-url
+
+  ofelia:
+    image: mcuadros/ofelia:0.3.23
+    depends_on:
+      cleanup:
+        condition: service_completed_successfully
+    volumes:
+      - ./ofelia.ini:/etc/ofelia/config.ini:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 
   proxy:
     image: nginx:1.30.9-alpine

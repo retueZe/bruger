@@ -23,7 +23,7 @@ type DbConnection interface {
 	UserSession() UserSessionReadRepository
 	AuthorizationCode() AuthorizationCodeReadRepository
 	AuthorizationSession() AuthorizationSessionReadRepository
-	Transact(ctx context.Context, cb func(tx Transaction)) error
+	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
 }
 
 type ClientReadRepository interface {
@@ -64,14 +64,17 @@ type UserSessionWriteRepository interface {
 	Create(item *entities.UserSession)
 	Extend(id valueobjects.UserSessionId, oldHashedRefreshToken valueobjects.Sha256Hash, newHashedRefreshToken valueobjects.Sha256Hash, expiresAt time.Time)
 	Delete(id valueobjects.UserSessionId)
+	DeleteExpired(before time.Time, limit int)
 }
 type AuthorizationCodeWriteRepository interface {
 	Create(item *entities.AuthorizationCode)
 	Redeem(hashedValue valueobjects.Sha256Hash, userSessionId valueobjects.UserSessionId, now time.Time)
+	DeleteExpired(before time.Time, limit int)
 }
 type AuthorizationSessionWriteRepository interface {
 	Create(item *entities.AuthorizationSession)
 	Delete(hashedId valueobjects.Sha256Hash)
+	DeleteExpired(before time.Time, limit int)
 	IncreaseEmailCodeActivationAttemptCount(hashedCode valueobjects.Sha256Hash, maxCount uint32, now time.Time)
 	ActivateEmailCode(hashedCode valueobjects.Sha256Hash, userId valueobjects.UserId, authChallenge valueobjects.Challenge, maxCount uint32, now time.Time)
 	UpdateEmail(hashedId valueobjects.Sha256Hash, email string, hashedCode valueobjects.Sha256Hash, now time.Time)

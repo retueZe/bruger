@@ -49,8 +49,9 @@ func (s *RevokeService) Revoke(ctx context.Context, p RevokeParams) error {
 		if session == nil || session.ClientId != client.Id {
 			return nil
 		}
-		return conn.Transact(ctx, func(tx ports.Transaction) {
+		_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 			tx.UserSession().Delete(session.Id)
 		})
+		return err
 	})
 }

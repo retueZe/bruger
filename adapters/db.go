@@ -61,25 +61,25 @@ func (c *ysqlConnection) AuthorizationSession() ports.AuthorizationSessionReadRe
 	return authorizationSessionReadRepository{c}
 }
 
-func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) error {
+func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
 	t := &ysqlTransaction{kms: c.kms}
 	cb(t)
 	if len(t.ops) == 0 {
-		return nil
+		return 0, nil
 	}
 
 	stmts := make([]statement, len(t.ops))
 	for i, op := range t.ops {
 		s, err := op(ctx)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		stmts[i] = s
 	}
 
 	tx, err := c.conn.Begin(ctx)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -88,14 +88,17 @@ func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transact
 		batch.Queue(s.sql, s.args...)
 	}
 	results := tx.SendBatch(ctx, batch)
-	err = checkResults(results, stmts)
+	rowsAffected, err := checkResults(results, stmts)
 	if closeErr := results.Close(); err == nil {
 		err = closeErr
 	}
 	if err != nil {
-		return transactionError(err)
+		return 0, transactionError(err)
 	}
-	return transactionError(tx.Commit(ctx))
+	if err := tx.Commit(ctx); err != nil {
+		return 0, transactionError(err)
+	}
+	return rowsAffected, nil
 }
 
 func (c *ysqlConnection) get(ctx context.Context, sql string, args []any, dest ...any) (bool, error) {
@@ -114,17 +117,19 @@ type statement struct {
 
 type operation func(ctx context.Context) (statement, error)
 
-func checkResults(results pgx.BatchResults, stmts []statement) error {
+func checkResults(results pgx.BatchResults, stmts []statement) (int64, error) {
+	var rowsAffected int64
 	for _, s := range stmts {
 		tag, err := results.Exec()
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if s.mustAffect && tag.RowsAffected() == 0 {
-			return ports.ErrTransactionFailed
+			return 0, ports.ErrTransactionFailed
 		}
+		rowsAffected += tag.RowsAffected()
 	}
-	return nil
+	return rowsAffected, nil
 }
 
 func transactionError(err error) error {
@@ -381,6 +386,13 @@ func (r userSessionWriteRepository) Delete(id valueobjects.UserSessionId) {
 	})
 }
 
+func (r userSessionWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM user_session WHERE expires_at < $1 AND id IN (SELECT id FROM user_session WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
+	})
+}
+
 type authorizationCodeData struct {
 	CodeChallenge []byte `json:"code_challenge"`
 	Nonce         string `json:"nonce"`
@@ -459,6 +471,13 @@ func (r authorizationCodeWriteRepository) Redeem(hashedValue valueobjects.Sha256
 		sql:        `UPDATE authorization_code SET user_session_id = $2 WHERE hashed_value = $1 AND user_session_id IS NULL AND expires_at >= $3`,
 		args:       []any{hashedValue[:], userSessionId[:], now},
 		mustAffect: true,
+	})
+}
+
+func (r authorizationCodeWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM authorization_code WHERE expires_at < $1 AND hashed_value IN (SELECT hashed_value FROM authorization_code WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
 	})
 }
 
@@ -595,6 +614,13 @@ func (r authorizationSessionWriteRepository) Delete(hashedId valueobjects.Sha256
 		sql:        `DELETE FROM authorization_session WHERE hashed_id = $1`,
 		args:       []any{hashedId[:]},
 		mustAffect: true,
+	})
+}
+
+func (r authorizationSessionWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM authorization_session WHERE expires_at < $1 AND hashed_id IN (SELECT hashed_id FROM authorization_session WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
 	})
 }
 

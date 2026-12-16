@@ -126,7 +126,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 				CreatedAt:          now,
 			}
 			session.ExpiresAt = session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
-			err = conn.Transact(ctx, func(tx ports.Transaction) {
+			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationCode().Redeem(hashedCode, session.Id, now)
 				tx.UserSession().Create(session)
 			})
@@ -195,7 +195,7 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 		}
 		next := s.random.GenerateToken()
 		expiresAt := session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
-		err = conn.Transact(ctx, func(tx ports.Transaction) {
+		_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 			tx.UserSession().Extend(session.Id, hashedRefreshToken, sha256.Sum256(next[:]), expiresAt)
 		})
 		if errors.Is(err, ports.ErrTransactionFailed) {
@@ -214,7 +214,7 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 }
 
 func revokeUserSession(ctx context.Context, conn ports.DbConnection, id valueobjects.UserSessionId, cause error) error {
-	err := conn.Transact(ctx, func(tx ports.Transaction) {
+	_, err := conn.Transact(ctx, func(tx ports.Transaction) {
 		tx.UserSession().Delete(id)
 	})
 	if err != nil {
