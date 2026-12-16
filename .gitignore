@@ -1,3 +1,4 @@
-/*.pem
 /build/
 *_templ.go
+*.pem
+.env
