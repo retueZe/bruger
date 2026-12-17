@@ -34,6 +34,11 @@ func NewAuthorizeController(service *app.AuthorizeService, rpId string, brand st
 func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 	setPageHeaders(w)
 
+	if !isNavigation(r) {
+		http.Error(w, "Invalid authorization request: not a page navigation.", http.StatusForbidden)
+		return
+	}
+
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		http.Error(w, "Invalid authorization request: the query string is malformed.", http.StatusBadRequest)
@@ -84,6 +89,13 @@ func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 		RpId:       c.rpId,
 		Challenge:  base64Url.EncodeToString(challenge[:]),
 	}))
+}
+
+func isNavigation(r *http.Request) bool {
+	if dest := r.Header.Get("Sec-Fetch-Dest"); dest != "" && dest != "document" {
+		return false
+	}
+	return !strings.HasPrefix(r.Header.Get("Sec-Purpose"), "prefetch") && r.Header.Get("Purpose") != "prefetch"
 }
 
 func parsePrologueParams(q url.Values) (app.AuthorizePrologueParams, error) {
