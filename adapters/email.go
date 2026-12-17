@@ -18,6 +18,7 @@ import (
 	"net/smtp"
 	"net/textproto"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,7 +72,7 @@ func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, c
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		conn.Close()
-		return err
+		return smtpError("greeting", err)
 	}
 	defer client.Close()
 
@@ -80,33 +81,65 @@ func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, c
 			return errors.New("smtp server does not support STARTTLS")
 		}
 		if err := client.StartTLS(c.tlsConfig); err != nil {
-			return err
+			return smtpError("STARTTLS", err)
 		}
 	}
 	if c.auth != nil {
 		if err := client.Auth(c.auth); err != nil {
-			return err
+			return smtpError("AUTH", err)
 		}
 	}
 	if err := client.Mail(header.From.Address); err != nil {
-		return err
+		return smtpError("MAIL", err)
 	}
 	for _, recipient := range recipients {
 		if err := client.Rcpt(recipient.Address); err != nil {
-			return err
+			return smtpError("RCPT", err)
 		}
 	}
 	w, err := client.Data()
 	if err != nil {
-		return err
+		return smtpError("DATA", err)
 	}
 	if err := writeMessage(ctx, w, header, builder.attachments); err != nil {
 		return err
 	}
 	if err := w.Close(); err != nil {
-		return err
+		return smtpError("DATA", err)
 	}
-	return client.Quit()
+	return smtpError("QUIT", client.Quit())
+}
+
+func smtpError(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var reply *textproto.Error
+	if errors.As(err, &reply) {
+		return fmt.Errorf("smtp %s: server replied %s", stage, replyCode(reply))
+	}
+	return fmt.Errorf("smtp %s: %w", stage, err)
+}
+
+func replyCode(reply *textproto.Error) string {
+	code := strconv.Itoa(reply.Code)
+	if status, _, _ := strings.Cut(reply.Msg, " "); isEnhancedStatusCode(status) {
+		return code + " " + status
+	}
+	return code
+}
+
+func isEnhancedStatusCode(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" || len(part) > 3 || strings.Trim(part, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 type smtpAttachment struct {
@@ -126,7 +159,7 @@ func checkAddresses(role string, addresses ...mail.Address) error {
 	for _, address := range addresses {
 		parsed, err := mail.ParseAddress(address.String())
 		if err != nil || parsed.Address != address.Address {
-			return fmt.Errorf("invalid %s address %q", role, address.Address)
+			return fmt.Errorf("invalid %s address", role)
 		}
 	}
 	return nil

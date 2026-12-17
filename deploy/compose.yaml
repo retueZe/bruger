@@ -134,6 +134,7 @@ services:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./cert.pem:/etc/nginx/tls/cert.pem:ro
       - ./key.pem:/etc/nginx/tls/key.pem:ro
+      - ./ca.pem:/etc/nginx/tls/ca.pem:ro
 
 volumes:
   yugabytedb:
