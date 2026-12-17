@@ -61,6 +61,10 @@ func (c *ysqlConnection) AuthorizationSession() ports.AuthorizationSessionReadRe
 	return authorizationSessionReadRepository{c}
 }
 
+func (c *ysqlConnection) EmailVerificationWindow() ports.EmailVerificationWindowReadRepository {
+	return emailVerificationWindowReadRepository{c}
+}
+
 func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
 	t := &ysqlTransaction{kms: c.kms}
 	cb(t)
@@ -176,6 +180,10 @@ func (t *ysqlTransaction) AuthorizationCode() ports.AuthorizationCodeWriteReposi
 
 func (t *ysqlTransaction) AuthorizationSession() ports.AuthorizationSessionWriteRepository {
 	return authorizationSessionWriteRepository{t}
+}
+
+func (t *ysqlTransaction) EmailVerificationWindow() ports.EmailVerificationWindowWriteRepository {
+	return emailVerificationWindowWriteRepository{t}
 }
 
 type clientReadRepository struct {
@@ -652,6 +660,65 @@ func (r authorizationSessionWriteRepository) UpdateEmail(hashedId valueobjects.S
 			mustAffect: true,
 		}, nil
 	})
+}
+
+type emailVerificationWindowReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r emailVerificationWindowReadRepository) Get(ctx context.Context, hashedRecipient valueobjects.Sha256Hash, length time.Duration, start time.Time) (*entities.EmailVerificationWindow, error) {
+	var (
+		sendCount            int64
+		createdAt, expiresAt time.Time
+	)
+	found, err := r.c.get(ctx,
+		`SELECT send_count, created_at, expires_at FROM email_verification_window WHERE hashed_recipient = $1 AND window_seconds = $2 AND window_start = $3`,
+		[]any{hashedRecipient[:], windowSeconds(length), start},
+		&sendCount, &createdAt, &expiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	window := &entities.EmailVerificationWindow{
+		HashedRecipient: hashedRecipient,
+		Length:          length,
+		Start:           start,
+		CreatedAt:       createdAt,
+		ExpiresAt:       expiresAt,
+	}
+	if window.SendCount, err = toUint32(sendCount); err != nil {
+		return nil, err
+	}
+	return window, nil
+}
+
+type emailVerificationWindowWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r emailVerificationWindowWriteRepository) IncreaseSendCount(item *entities.EmailVerificationWindow, maxCount uint32) {
+	window := *item
+	r.t.add(statement{
+		sql: `INSERT INTO email_verification_window (hashed_recipient, window_seconds, window_start, send_count, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (hashed_recipient, window_seconds, window_start) DO UPDATE SET send_count = email_verification_window.send_count + 1
+			WHERE email_verification_window.send_count < $7`,
+		args: []any{
+			window.HashedRecipient[:], windowSeconds(window.Length), window.Start, int64(window.SendCount),
+			window.CreatedAt, window.ExpiresAt, int64(maxCount),
+		},
+		mustAffect: true,
+	})
+}
+
+func (r emailVerificationWindowWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM email_verification_window WHERE expires_at < $1 AND (hashed_recipient, window_seconds, window_start) IN (SELECT hashed_recipient, window_seconds, window_start FROM email_verification_window WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
+	})
+}
+
+func windowSeconds(length time.Duration) int64 {
+	return int64(length / time.Second)
 }
 
 func parsePasskeyMethod(s string) (valueobjects.PasskeyMethod, error) {

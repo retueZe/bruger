@@ -61,6 +61,16 @@ CREATE TABLE authorization_session (
     CHECK ((email_encrypted_data IS NULL) = (email_encrypted_dek IS NULL))
 );
 
+CREATE TABLE email_verification_window (
+    hashed_recipient BYTEA NOT NULL CHECK (octet_length(hashed_recipient) = 32),
+    window_seconds INTEGER NOT NULL CHECK (window_seconds > 0),
+    window_start TIMESTAMPTZ NOT NULL,
+    send_count BIGINT NOT NULL CHECK (send_count BETWEEN 1 AND 4294967295),
+    created_at TIMESTAMPTZ NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (hashed_recipient, window_seconds, window_start)
+);
+
 CREATE UNIQUE INDEX authorization_session_hashed_email_code_key
     ON authorization_session (hashed_email_code)
     WHERE hashed_email_code IS NOT NULL;
@@ -70,3 +80,5 @@ CREATE INDEX user_session_expires_at_idx ON user_session (expires_at ASC);
 CREATE INDEX authorization_code_expires_at_idx ON authorization_code (expires_at ASC);
 
 CREATE INDEX authorization_session_expires_at_idx ON authorization_session (expires_at ASC);
+
+CREATE INDEX email_verification_window_expires_at_idx ON email_verification_window (expires_at ASC);

@@ -47,8 +47,8 @@ func run() int {
 	service := app.NewCleanupService(adapters.NewYsqlClient(pool, nil), adapters.NewSystemTimeProvider(), grace, batchSize)
 	result, err := service.Run(ctx)
 	if result.Total() > 0 {
-		log.Printf("deleted %d authorization sessions, %d authorization codes, %d user sessions",
-			result.AuthorizationSessions, result.AuthorizationCodes, result.UserSessions)
+		log.Printf("deleted %d authorization sessions, %d authorization codes, %d user sessions, %d email verification windows",
+			result.AuthorizationSessions, result.AuthorizationCodes, result.UserSessions, result.EmailVerificationWindows)
 	}
 	if err != nil {
 		log.Print("cleanup error: ", err)

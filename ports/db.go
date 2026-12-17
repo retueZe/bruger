@@ -23,6 +23,7 @@ type DbConnection interface {
 	UserSession() UserSessionReadRepository
 	AuthorizationCode() AuthorizationCodeReadRepository
 	AuthorizationSession() AuthorizationSessionReadRepository
+	EmailVerificationWindow() EmailVerificationWindowReadRepository
 	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
 }
 
@@ -45,6 +46,9 @@ type AuthorizationSessionReadRepository interface {
 	Get(ctx context.Context, hashedId valueobjects.Sha256Hash) (*entities.AuthorizationSession, error)
 	GetByHashedEmailCode(ctx context.Context, hashedEmailCode valueobjects.Sha256Hash) (*entities.AuthorizationSession, error)
 }
+type EmailVerificationWindowReadRepository interface {
+	Get(ctx context.Context, hashedRecipient valueobjects.Sha256Hash, length time.Duration, start time.Time) (*entities.EmailVerificationWindow, error)
+}
 
 type Transaction interface {
 	User() UserWriteRepository
@@ -52,6 +56,7 @@ type Transaction interface {
 	UserSession() UserSessionWriteRepository
 	AuthorizationCode() AuthorizationCodeWriteRepository
 	AuthorizationSession() AuthorizationSessionWriteRepository
+	EmailVerificationWindow() EmailVerificationWindowWriteRepository
 }
 type UserWriteRepository interface {
 	Create(item *entities.User)
@@ -78,4 +83,8 @@ type AuthorizationSessionWriteRepository interface {
 	IncreaseEmailCodeActivationAttemptCount(hashedCode valueobjects.Sha256Hash, maxCount uint32, now time.Time)
 	ActivateEmailCode(hashedCode valueobjects.Sha256Hash, userId valueobjects.UserId, authChallenge valueobjects.Challenge, maxCount uint32, now time.Time)
 	UpdateEmail(hashedId valueobjects.Sha256Hash, email string, hashedCode valueobjects.Sha256Hash, now time.Time)
+}
+type EmailVerificationWindowWriteRepository interface {
+	IncreaseSendCount(item *entities.EmailVerificationWindow, maxCount uint32)
+	DeleteExpired(before time.Time, limit int)
 }

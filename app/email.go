@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"bruger/utils"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"html"
 	"net/mail"
+	"time"
 )
 
 var (
@@ -17,19 +19,26 @@ var (
 	ErrEmailSessionExpired  = errors.New("email service: session expired")
 	ErrEmailForbidden       = errors.New("email service: forbidden")
 	ErrEmailInvalid         = errors.New("email service: invalid email")
+	ErrEmailRecipientLimit  = errors.New("email service: recipient limit reached")
 )
 
-type EmailService struct {
-	dbClient     ports.DbClient
-	emailClient  ports.EmailClient
-	random       ports.Random
-	timeProvider ports.TimeProvider
-	from         mail.Address
-	createUrl    string
+type EmailVerificationLimit struct {
+	Window   time.Duration
+	MaxCount uint32
 }
 
-func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string) *EmailService {
-	return &EmailService{dbClient, emailClient, random, timeProvider, from, createUrl}
+type EmailService struct {
+	dbClient           ports.DbClient
+	emailClient        ports.EmailClient
+	random             ports.Random
+	timeProvider       ports.TimeProvider
+	from               mail.Address
+	createUrl          string
+	verificationLimits []EmailVerificationLimit
+}
+
+func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string, verificationLimits []EmailVerificationLimit) *EmailService {
+	return &EmailService{dbClient, emailClient, random, timeProvider, from, createUrl, verificationLimits}
 }
 
 func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.AuthorizationSessionId, email string) error {
@@ -37,30 +46,18 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		return ErrEmailInvalid
 	}
 
+	hashedSessionId := sha256.Sum256(sessionId[:])
+	hashedRecipient := sha256.Sum256([]byte(utils.CanonicalEmail(email)))
 	var emailCode valueobjects.RandomToken
 	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {
-		now := s.timeProvider.Now()
-		hashedSessionId := sha256.Sum256(sessionId[:])
-		session, err := conn.AuthorizationSession().Get(ctx, hashedSessionId)
-		if err != nil {
-			return err
+		for range 5 {
+			var err error
+			emailCode, err = s.updateEmail(ctx, conn, hashedSessionId, hashedRecipient, email)
+			if !errors.Is(err, ports.ErrTransactionFailed) {
+				return err
+			}
 		}
-		if session == nil {
-			return ErrEmailSessionNotFound
-		}
-		if session.IsExpired(now) {
-			return ErrEmailSessionExpired
-		}
-		if !session.CanChangeEmail() {
-			return ErrEmailForbidden
-		}
-
-		emailCode = s.random.GenerateToken()
-		hashedEmailCode := sha256.Sum256(emailCode[:])
-		_, err = conn.Transact(ctx, func(tx ports.Transaction) {
-			tx.AuthorizationSession().UpdateEmail(hashedSessionId, email, hashedEmailCode, now)
-		})
-		return err
+		return ports.ErrTransactionOutOfRetries
 	})
 	if err != nil {
 		return err
@@ -79,4 +76,43 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		HtmlBody:      "<div>Your email verification code <a href=\"" + html.EscapeString(link) + "\">link</a>.</div>",
 	}, nil)
 	return err
+}
+
+func (s *EmailService) updateEmail(ctx context.Context, conn ports.DbConnection, hashedSessionId, hashedRecipient valueobjects.Sha256Hash, email string) (valueobjects.RandomToken, error) {
+	now := s.timeProvider.Now()
+	session, err := conn.AuthorizationSession().Get(ctx, hashedSessionId)
+	if err != nil {
+		return valueobjects.RandomToken{}, err
+	}
+	if session == nil {
+		return valueobjects.RandomToken{}, ErrEmailSessionNotFound
+	}
+	if session.IsExpired(now) {
+		return valueobjects.RandomToken{}, ErrEmailSessionExpired
+	}
+	if !session.CanChangeEmail() {
+		return valueobjects.RandomToken{}, ErrEmailForbidden
+	}
+
+	windows := make([]*entities.EmailVerificationWindow, len(s.verificationLimits))
+	for i, limit := range s.verificationLimits {
+		windows[i] = entities.NewEmailVerificationWindow(hashedRecipient, limit.Window, now)
+		current, err := conn.EmailVerificationWindow().Get(ctx, hashedRecipient, limit.Window, windows[i].Start)
+		if err != nil {
+			return valueobjects.RandomToken{}, err
+		}
+		if current != nil && current.IsExhausted(limit.MaxCount) {
+			return valueobjects.RandomToken{}, ErrEmailRecipientLimit
+		}
+	}
+
+	emailCode := s.random.GenerateToken()
+	hashedEmailCode := sha256.Sum256(emailCode[:])
+	_, err = conn.Transact(ctx, func(tx ports.Transaction) {
+		tx.AuthorizationSession().UpdateEmail(hashedSessionId, email, hashedEmailCode, now)
+		for i, limit := range s.verificationLimits {
+			tx.EmailVerificationWindow().IncreaseSendCount(windows[i], limit.MaxCount)
+		}
+	})
+	return emailCode, err
 }

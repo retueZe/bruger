@@ -315,7 +315,10 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
 	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute)
-	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create")
+	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
+		{Window: time.Hour, MaxCount: 3},
+		{Window: 24 * time.Hour, MaxCount: 10},
+	})
 	tokenService := app.NewTokenService(deps.dbClient, deps.random, deps.timeProvider, deps.tokenSigner, s.origin, app.TokenLifetimes{
 		AccessToken:      10 * time.Minute,
 		IdToken:          10 * time.Minute,
