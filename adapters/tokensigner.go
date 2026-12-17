@@ -3,7 +3,12 @@ package adapters
 import (
 	"bruger/ports"
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/asn1"
 	"errors"
 	"fmt"
@@ -29,9 +34,10 @@ type AwsKmsTokenSigner struct {
 	jwkKeyId         string
 	algorithm        string
 	signingAlgorithm types.SigningAlgorithmSpec
+	publicKey        crypto.PublicKey
 }
 
-func NewAwsKmsTokenSigner(api *kms.Client, keyId, jwkKeyId, algorithm string) (*AwsKmsTokenSigner, error) {
+func NewAwsKmsTokenSigner(ctx context.Context, api *kms.Client, keyId, jwkKeyId, algorithm string) (*AwsKmsTokenSigner, error) {
 	var signingAlgorithm types.SigningAlgorithmSpec
 	switch algorithm {
 	case TokenAlgorithmEs256:
@@ -41,7 +47,29 @@ func NewAwsKmsTokenSigner(api *kms.Client, keyId, jwkKeyId, algorithm string) (*
 	default:
 		return nil, fmt.Errorf("unsupported token algorithm %q", algorithm)
 	}
-	return &AwsKmsTokenSigner{api, keyId, jwkKeyId, algorithm, signingAlgorithm}, nil
+	out, err := api.GetPublicKey(ctx, &kms.GetPublicKeyInput{KeyId: aws.String(keyId)})
+	if err != nil {
+		return nil, fmt.Errorf("getting public key of %s: %w", keyId, err)
+	}
+	publicKey, err := x509.ParsePKIXPublicKey(out.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("parsing public key of %s: %w", keyId, err)
+	}
+	if !fitsAlgorithm(publicKey, algorithm) {
+		return nil, fmt.Errorf("public key of %s does not fit %s", keyId, algorithm)
+	}
+	return &AwsKmsTokenSigner{api, keyId, jwkKeyId, algorithm, signingAlgorithm, publicKey}, nil
+}
+
+func fitsAlgorithm(publicKey crypto.PublicKey, algorithm string) bool {
+	switch key := publicKey.(type) {
+	case *ecdsa.PublicKey:
+		return algorithm == TokenAlgorithmEs256 && key.Curve == elliptic.P256()
+	case *rsa.PublicKey:
+		return algorithm == TokenAlgorithmRs256
+	default:
+		return false
+	}
 }
 
 func (s *AwsKmsTokenSigner) Algorithm() string {
@@ -67,6 +95,23 @@ func (s *AwsKmsTokenSigner) Sign(ctx context.Context, signingInput []byte) ([]by
 		return es256SignatureFromDer(out.Signature)
 	}
 	return out.Signature, nil
+}
+
+func (s *AwsKmsTokenSigner) Verify(signingInput, signature []byte) bool {
+	digest := sha256.Sum256(signingInput)
+	switch key := s.publicKey.(type) {
+	case *ecdsa.PublicKey:
+		if len(signature) != 2*es256CoordinateSize {
+			return false
+		}
+		r := new(big.Int).SetBytes(signature[:es256CoordinateSize])
+		v := new(big.Int).SetBytes(signature[es256CoordinateSize:])
+		return ecdsa.Verify(key, digest[:], r, v)
+	case *rsa.PublicKey:
+		return rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature) == nil
+	default:
+		return false
+	}
 }
 
 func es256SignatureFromDer(der []byte) ([]byte, error) {

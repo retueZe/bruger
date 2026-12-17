@@ -51,6 +51,7 @@ cat >"$work/openid-configuration.json" <<EOF
   "issuer": "$ORIGIN",
   "authorization_endpoint": "$ORIGIN/authorize",
   "token_endpoint": "$ORIGIN/token",
+  "userinfo_endpoint": "$ORIGIN/userinfo",
   "revocation_endpoint": "$ORIGIN/revoke",
   "jwks_uri": "$ORIGIN/jwks",
   "response_types_supported": ["code"],

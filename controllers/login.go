@@ -30,7 +30,7 @@ func NewPasskeyController(service *app.LoginService) *LoginController {
 	return &LoginController{service}
 }
 
-func (c *LoginController) Handle(w http.ResponseWriter, r *http.Request) {
+func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
 	setPageHeaders(w)
 
 	sessionId, ok := readSessionId(r)

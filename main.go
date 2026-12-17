@@ -268,12 +268,16 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("generating data key with %s: %w", s.kmsDataKeyId, err)
 	}
 
-	tokenSigner, err := adapters.NewAwsKmsTokenSigner(kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
+	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tokenSigner.Sign(ctx, []byte("startup")); err != nil {
+	signature, err := tokenSigner.Sign(ctx, []byte("startup"))
+	if err != nil {
 		return nil, fmt.Errorf("signing with %s: %w", s.kmsSigningKeyId, err)
+	}
+	if !tokenSigner.Verify([]byte("startup"), signature) {
+		return nil, fmt.Errorf("signing with %s: signature does not verify with its public key", s.kmsSigningKeyId)
 	}
 
 	emailClient, err := newEmailClient(s)
@@ -319,6 +323,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 		SessionMax:       90 * 24 * time.Hour,
 	})
 	revokeService := app.NewRevokeService(deps.dbClient)
+	userinfoService := app.NewUserinfoService(deps.dbClient, deps.timeProvider, deps.tokenSigner, s.origin)
 
 	authorizeController := controllers.NewAuthorizeController(authorizeService, s.rpId, s.brandName)
 	createController := controllers.NewCreateController(createService, s.rpId, s.brandName)
@@ -326,13 +331,16 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	emailController := controllers.NewEmailController(emailService)
 	tokenController := controllers.NewTokenController(tokenService, s.brandName)
 	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
+	userinfoController := controllers.NewUserinfoController(userinfoService, s.brandName)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /authorize", authorizeController.Get)
 	mux.HandleFunc("POST /email", emailController.Post)
 	mux.HandleFunc("GET /create", createController.Get)
-	mux.HandleFunc("POST /login", passkeyController.Handle)
+	mux.HandleFunc("POST /login", passkeyController.Post)
 	mux.HandleFunc("POST /token", tokenController.Post)
 	mux.HandleFunc("POST /revoke", revokeController.Post)
+	mux.HandleFunc("GET /userinfo", userinfoController.Post)
+	mux.HandleFunc("POST /userinfo", userinfoController.Post)
 	return mux
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -230,13 +231,13 @@ type jwtHeader struct {
 }
 
 type accessTokenClaims struct {
-	Issuer   string `json:"iss"`
-	Subject  string `json:"sub"`
-	Audience any    `json:"aud"`
-	ClientId string `json:"client_id"`
-	IssuedAt int64  `json:"iat"`
-	Expires  int64  `json:"exp"`
-	Id       string `json:"jti"`
+	Issuer   string   `json:"iss"`
+	Subject  string   `json:"sub"`
+	Audience []string `json:"aud"`
+	ClientId string   `json:"client_id"`
+	IssuedAt int64    `json:"iat"`
+	Expires  int64    `json:"exp"`
+	Id       string   `json:"jti"`
 }
 
 type idTokenClaims struct {
@@ -258,7 +259,7 @@ func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *
 	accessToken, err := s.signJwt(ctx, accessTokenType, accessTokenClaims{
 		Issuer:   s.issuer,
 		Subject:  subject,
-		Audience: accessTokenAudience(client, clientId),
+		Audience: accessTokenAudience(client, clientId, s.issuer),
 		ClientId: clientId,
 		IssuedAt: now.Unix(),
 		Expires:  now.Add(s.lifetimes.AccessToken).Unix(),
@@ -288,15 +289,15 @@ func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *
 }
 
 func (s *TokenService) signJwt(ctx context.Context, typ string, claims any) (string, error) {
-	header, err := json.Marshal(jwtHeader{Algorithm: s.signer.Algorithm(), KeyId: s.signer.KeyId(), Type: typ})
+	header, err := encodeJwtSegment(jwtHeader{Algorithm: s.signer.Algorithm(), KeyId: s.signer.KeyId(), Type: typ})
 	if err != nil {
 		return "", err
 	}
-	payload, err := json.Marshal(claims)
+	payload, err := encodeJwtSegment(claims)
 	if err != nil {
 		return "", err
 	}
-	signingInput := jwtEncoding.EncodeToString(header) + "." + jwtEncoding.EncodeToString(payload)
+	signingInput := header + "." + payload
 	signature, err := s.signer.Sign(ctx, []byte(signingInput))
 	if err != nil {
 		return "", err
@@ -304,13 +305,18 @@ func (s *TokenService) signJwt(ctx context.Context, typ string, claims any) (str
 	return signingInput + "." + jwtEncoding.EncodeToString(signature), nil
 }
 
-func accessTokenAudience(client *entities.Client, clientId string) any {
-	switch len(client.Audience) {
-	case 0:
-		return clientId
-	case 1:
-		return client.Audience[0]
-	default:
-		return client.Audience
+func encodeJwtSegment(value any) (string, error) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return "", err
 	}
+	return jwtEncoding.EncodeToString(b), nil
+}
+
+func accessTokenAudience(client *entities.Client, clientId, issuer string) []string {
+	audience := client.Audience
+	if slices.Contains(audience, issuer) {
+		return audience
+	}
+	return slices.Concat(audience, []string{issuer})
 }
