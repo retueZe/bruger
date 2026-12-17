@@ -259,7 +259,7 @@ func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *
 	accessToken, err := s.signJwt(ctx, accessTokenType, accessTokenClaims{
 		Issuer:   s.issuer,
 		Subject:  subject,
-		Audience: accessTokenAudience(client, clientId, s.issuer),
+		Audience: accessTokenAudience(client, s.issuer),
 		ClientId: clientId,
 		IssuedAt: now.Unix(),
 		Expires:  now.Add(s.lifetimes.AccessToken).Unix(),
@@ -313,7 +313,7 @@ func encodeJwtSegment(value any) (string, error) {
 	return jwtEncoding.EncodeToString(b), nil
 }
 
-func accessTokenAudience(client *entities.Client, clientId, issuer string) []string {
+func accessTokenAudience(client *entities.Client, issuer string) []string {
 	audience := client.Audience
 	if slices.Contains(audience, issuer) {
 		return audience
