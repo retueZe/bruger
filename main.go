@@ -8,6 +8,7 @@ import (
 	"bruger/app"
 	"bruger/controllers"
 	"bruger/ports"
+	"bruger/utils"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -29,6 +31,13 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+const (
+	emailRelayBacklog     = 128
+	emailRelayConcurrency = 8
+	emailSendTimeout      = 15 * time.Second
+	emailDrainTimeout     = 20 * time.Second
 )
 
 func main() {
@@ -64,7 +73,7 @@ func main() {
 	log.Printf("listening on %s for %s", sv.Addr, strings.Join(cert.Leaf.DNSNames, ", "))
 
 	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	select {
 	case err := <-errc:
@@ -79,6 +88,12 @@ func main() {
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal("server error: ", err)
+	}
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), emailDrainTimeout)
+	defer drainCancel()
+	if err := deps.relay.Shutdown(drainCtx); err != nil {
+		log.Print("email relay shutdown error: ", err)
 	}
 }
 
@@ -222,6 +237,7 @@ func isDisplayText(s string) bool {
 type dependencies struct {
 	dbClient     ports.DbClient
 	emailClient  ports.EmailClient
+	relay        *utils.Relay
 	random       ports.Random
 	timeProvider ports.TimeProvider
 	tokenSigner  ports.TokenSigner
@@ -288,6 +304,7 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	return &dependencies{
 		dbClient:     adapters.NewYsqlClient(pool, kmsClient),
 		emailClient:  emailClient,
+		relay:        utils.NewRelay(emailRelayBacklog, emailRelayConcurrency),
 		random:       adapters.NewCryptoRandom(),
 		timeProvider: timeProvider,
 		tokenSigner:  tokenSigner,
@@ -315,7 +332,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
 	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute)
-	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
+	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.relay, emailSendTimeout, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
 		{Window: time.Hour, MaxCount: 3},
 		{Window: 24 * time.Hour, MaxCount: 10},
 	})

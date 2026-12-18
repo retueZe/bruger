@@ -11,9 +11,10 @@ import (
 )
 
 const (
-	invalidEmailMessage   = "Enter a valid email address."
-	emailVerifiedMessage  = "Your email is already verified. Continue in the tab you opened from the email link."
-	recipientLimitMessage = "Too many verification emails were sent to this address. Try again later."
+	invalidEmailMessage     = "Enter a valid email address."
+	emailVerifiedMessage    = "Your email is already verified. Continue in the tab you opened from the email link."
+	recipientLimitMessage   = "Too many verification emails were sent to this address. Try again later."
+	emailUnavailableMessage = "We can't send emails right now. Try again in a few minutes."
 )
 
 type EmailController struct {
@@ -49,6 +50,8 @@ func (c *EmailController) Post(w http.ResponseWriter, r *http.Request) {
 		renderEmailForm(w, r, http.StatusUnprocessableEntity, pages.EmailFormProps{Email: email, Error: emailVerifiedMessage})
 	case errors.Is(err, app.ErrEmailRecipientLimit):
 		renderEmailForm(w, r, http.StatusUnprocessableEntity, pages.EmailFormProps{Email: email, Error: recipientLimitMessage})
+	case errors.Is(err, app.ErrEmailUnavailable):
+		renderEmailForm(w, r, http.StatusUnprocessableEntity, pages.EmailFormProps{Email: email, Error: emailUnavailableMessage})
 	case err != nil:
 		log.Printf("email: %v", err)
 		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)

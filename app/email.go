@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"html"
+	"log"
 	"net/mail"
 	"time"
 )
@@ -20,6 +21,7 @@ var (
 	ErrEmailForbidden       = errors.New("email service: forbidden")
 	ErrEmailInvalid         = errors.New("email service: invalid email")
 	ErrEmailRecipientLimit  = errors.New("email service: recipient limit reached")
+	ErrEmailUnavailable     = errors.New("email service: sending is unavailable")
 )
 
 type EmailVerificationLimit struct {
@@ -30,6 +32,8 @@ type EmailVerificationLimit struct {
 type EmailService struct {
 	dbClient           ports.DbClient
 	emailClient        ports.EmailClient
+	relay              *utils.Relay
+	sendTimeout        time.Duration
 	random             ports.Random
 	timeProvider       ports.TimeProvider
 	from               mail.Address
@@ -37,14 +41,20 @@ type EmailService struct {
 	verificationLimits []EmailVerificationLimit
 }
 
-func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string, verificationLimits []EmailVerificationLimit) *EmailService {
-	return &EmailService{dbClient, emailClient, random, timeProvider, from, createUrl, verificationLimits}
+func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, relay *utils.Relay, sendTimeout time.Duration, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string, verificationLimits []EmailVerificationLimit) *EmailService {
+	return &EmailService{dbClient, emailClient, relay, sendTimeout, random, timeProvider, from, createUrl, verificationLimits}
 }
 
 func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.AuthorizationSessionId, email string) error {
 	if !utils.IsEmailValid(email) {
 		return ErrEmailInvalid
 	}
+
+	slot, ok := s.relay.Reserve()
+	if !ok {
+		return ErrEmailUnavailable
+	}
+	defer slot.Release()
 
 	hashedSessionId := sha256.Sum256(sessionId[:])
 	hashedRecipient := sha256.Sum256([]byte(utils.CanonicalEmail(email)))
@@ -65,7 +75,7 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 
 	// reconcilation path: user clicks the "send email" button again
 	link := s.createUrl + "?code=" + base64.RawURLEncoding.EncodeToString(emailCode[:])
-	err = s.emailClient.Send(ctx, &ports.EmailHeader{
+	header := &ports.EmailHeader{
 		From: s.from,
 		To: mail.Address{
 			Name:    "",
@@ -74,8 +84,13 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		SubjectLine:   "Email verification",
 		PlainTextBody: "Your email verification code link " + link + ".",
 		HtmlBody:      "<div>Your email verification code <a href=\"" + html.EscapeString(link) + "\">link</a>.</div>",
-	}, nil)
-	return err
+	}
+	slot.Run(s.sendTimeout, func(ctx context.Context) {
+		if err := s.emailClient.Send(ctx, header, nil); err != nil {
+			log.Printf("email service: send: %v", err)
+		}
+	})
+	return nil
 }
 
 func (s *EmailService) updateEmail(ctx context.Context, conn ports.DbConnection, hashedSessionId, hashedRecipient valueobjects.Sha256Hash, email string) (valueobjects.RandomToken, error) {

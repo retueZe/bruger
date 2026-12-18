@@ -78,6 +78,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: backend
+    stop_grace_period: 35s
     depends_on:
       seed:
         condition: service_completed_successfully
