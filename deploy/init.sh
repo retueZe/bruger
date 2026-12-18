@@ -60,7 +60,7 @@ cat >"$work/openid-configuration.json" <<EOF
   "subject_types_supported": ["public"],
   "id_token_signing_alg_values_supported": ["ES256"],
   "scopes_supported": ["openid", "email"],
-  "claims_supported": ["iss", "sub", "aud", "iat", "exp", "nonce", "email", "email_verified"],
+  "claims_supported": ["iss", "sub", "aud", "iat", "exp", "nonce", "auth_time", "email", "email_verified"],
   "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
   "revocation_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
   "code_challenge_methods_supported": ["S256"],

@@ -31,6 +31,7 @@ CREATE TABLE user_session (
     user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     client_id BYTEA NOT NULL REFERENCES client (id) ON DELETE CASCADE,
     hashed_refresh_token BYTEA NOT NULL UNIQUE CHECK (octet_length(hashed_refresh_token) = 32),
+    authenticated_at TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL
 );

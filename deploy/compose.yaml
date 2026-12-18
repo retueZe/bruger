@@ -79,6 +79,13 @@ services:
       dockerfile: deploy/Dockerfile
       target: backend
     stop_grace_period: 35s
+    healthcheck:
+      test: ["CMD", "/app/bruger", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
     depends_on:
       seed:
         condition: service_completed_successfully
@@ -126,7 +133,7 @@ services:
     image: nginx:1.30.9-alpine
     depends_on:
       backend:
-        condition: service_started
+        condition: service_healthy
       localstack:
         condition: service_healthy
     ports:

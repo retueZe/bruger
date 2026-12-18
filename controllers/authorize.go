@@ -177,6 +177,17 @@ func parseBodyParams(q url.Values, client *entities.Client, state string) (app.A
 		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorInvalidRequest, "nonce is too long")
 	}
 
+	prompt, ok := single(q, "prompt")
+	if !ok {
+		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorInvalidRequest, "prompt is repeated")
+	}
+	if prompts := strings.Split(prompt, " "); slices.Contains(prompts, "none") {
+		if len(prompts) > 1 {
+			return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorInvalidRequest, "prompt=none cannot be combined with other values")
+		}
+		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorLoginRequired, "every sign-in requires a passkey")
+	}
+
 	return app.AuthorizeBodyParams{
 		Client:        client,
 		State:         state,

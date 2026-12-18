@@ -11,6 +11,8 @@ import (
 	"bruger/utils"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"log"
@@ -38,9 +40,18 @@ const (
 	emailRelayConcurrency = 8
 	emailSendTimeout      = 15 * time.Second
 	emailDrainTimeout     = 20 * time.Second
+	emailBudgetBurst      = 50
+	emailBudgetRefill     = 6 * time.Second
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
+		if err := healthcheck(); err != nil {
+			log.Fatal("healthcheck: ", err)
+		}
+		return
+	}
+
 	cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 	if err != nil {
 		log.Fatal("loading certificate error: ", err)
@@ -95,6 +106,50 @@ func main() {
 	if err := deps.relay.Shutdown(drainCtx); err != nil {
 		log.Print("email relay shutdown error: ", err)
 	}
+}
+
+func healthcheck() error {
+	host, port, err := net.SplitHostPort(os.Getenv("LISTEN_ADDR"))
+	if err != nil {
+		return fmt.Errorf("LISTEN_ADDR: %w", err)
+	}
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		host = "localhost"
+	}
+	certPem, err := os.ReadFile("cert.pem")
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode(certPem)
+	if block == nil {
+		return errors.New("cert.pem: no PEM block")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return fmt.Errorf("cert.pem: %w", err)
+	}
+	if len(leaf.DNSNames) == 0 {
+		return errors.New("cert.pem: no DNS names")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	client := &http.Client{
+		Timeout: 3 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			RootCAs:    roots,
+			ServerName: leaf.DNSNames[0],
+			MinVersion: tls.VersionTLS12,
+		}},
+	}
+	resp, err := client.Get("https://" + net.JoinHostPort(host, port) + "/health")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("status %d", resp.StatusCode)
+	}
+	return nil
 }
 
 type settings struct {
@@ -238,9 +293,11 @@ type dependencies struct {
 	dbClient     ports.DbClient
 	emailClient  ports.EmailClient
 	relay        *utils.Relay
+	emailBudget  *utils.TokenBucket
 	random       ports.Random
 	timeProvider ports.TimeProvider
 	tokenSigner  ports.TokenSigner
+	ping         func(ctx context.Context) error
 	close        func()
 }
 
@@ -305,9 +362,11 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		dbClient:     adapters.NewYsqlClient(pool, kmsClient),
 		emailClient:  emailClient,
 		relay:        utils.NewRelay(emailRelayBacklog, emailRelayConcurrency),
+		emailBudget:  utils.NewTokenBucket(emailBudgetBurst, emailBudgetRefill, timeProvider.Now),
 		random:       adapters.NewCryptoRandom(),
 		timeProvider: timeProvider,
 		tokenSigner:  tokenSigner,
+		ping:         pool.Ping,
 		close:        pool.Close,
 	}, nil
 }
@@ -332,7 +391,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
 	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute)
-	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.relay, emailSendTimeout, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
+	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.relay, deps.emailBudget, emailSendTimeout, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
 		{Window: time.Hour, MaxCount: 3},
 		{Window: 24 * time.Hour, MaxCount: 10},
 	})
@@ -352,6 +411,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	tokenController := controllers.NewTokenController(tokenService, s.brandName)
 	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
 	userinfoController := controllers.NewUserinfoController(userinfoService, s.brandName)
+	healthController := controllers.NewHealthController(deps.ping)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /authorize", authorizeController.Get)
@@ -362,5 +422,6 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	mux.HandleFunc("POST /revoke", revokeController.Post)
 	mux.HandleFunc("GET /userinfo", userinfoController.Post)
 	mux.HandleFunc("POST /userinfo", userinfoController.Post)
+	mux.HandleFunc("GET /health", healthController.Get)
 	return mux
 }

@@ -12,8 +12,11 @@ import (
 	"html"
 	"log"
 	"net/mail"
+	"sync/atomic"
 	"time"
 )
+
+const budgetReportInterval = time.Minute
 
 var (
 	ErrEmailSessionNotFound = errors.New("email service: session not found")
@@ -33,16 +36,29 @@ type EmailService struct {
 	dbClient           ports.DbClient
 	emailClient        ports.EmailClient
 	relay              *utils.Relay
+	budget             *utils.TokenBucket
 	sendTimeout        time.Duration
 	random             ports.Random
 	timeProvider       ports.TimeProvider
 	from               mail.Address
 	createUrl          string
 	verificationLimits []EmailVerificationLimit
+	budgetReportedAt   atomic.Int64
 }
 
-func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, relay *utils.Relay, sendTimeout time.Duration, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string, verificationLimits []EmailVerificationLimit) *EmailService {
-	return &EmailService{dbClient, emailClient, relay, sendTimeout, random, timeProvider, from, createUrl, verificationLimits}
+func NewEmailService(dbClient ports.DbClient, emailClient ports.EmailClient, relay *utils.Relay, budget *utils.TokenBucket, sendTimeout time.Duration, random ports.Random, timeProvider ports.TimeProvider, from mail.Address, createUrl string, verificationLimits []EmailVerificationLimit) *EmailService {
+	return &EmailService{
+		dbClient:           dbClient,
+		emailClient:        emailClient,
+		relay:              relay,
+		budget:             budget,
+		sendTimeout:        sendTimeout,
+		random:             random,
+		timeProvider:       timeProvider,
+		from:               from,
+		createUrl:          createUrl,
+		verificationLimits: verificationLimits,
+	}
 }
 
 func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.AuthorizationSessionId, email string) error {
@@ -55,6 +71,10 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		return ErrEmailUnavailable
 	}
 	defer slot.Release()
+	if !s.budget.Take() {
+		s.reportBudgetExhausted()
+		return ErrEmailUnavailable
+	}
 
 	hashedSessionId := sha256.Sum256(sessionId[:])
 	hashedRecipient := sha256.Sum256([]byte(utils.CanonicalEmail(email)))
@@ -70,6 +90,7 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		return ports.ErrTransactionOutOfRetries
 	})
 	if err != nil {
+		s.budget.Refund()
 		return err
 	}
 
@@ -91,6 +112,15 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 		}
 	})
 	return nil
+}
+
+func (s *EmailService) reportBudgetExhausted() {
+	now := s.timeProvider.Now().UnixNano()
+	last := s.budgetReportedAt.Load()
+	if now-last < int64(budgetReportInterval) || !s.budgetReportedAt.CompareAndSwap(last, now) {
+		return
+	}
+	log.Print("email service: send budget exhausted, refusing verification emails")
 }
 
 func (s *EmailService) updateEmail(ctx context.Context, conn ports.DbConnection, hashedSessionId, hashedRecipient valueobjects.Sha256Hash, email string) (valueobjects.RandomToken, error) {

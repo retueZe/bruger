@@ -342,18 +342,18 @@ type userSessionReadRepository struct {
 
 func (r userSessionReadRepository) Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error) {
 	var (
-		id, userId, clientId []byte
-		createdAt, expiresAt time.Time
+		id, userId, clientId                  []byte
+		authenticatedAt, createdAt, expiresAt time.Time
 	)
 	found, err := r.c.get(ctx,
-		`SELECT id, user_id, client_id, created_at, expires_at FROM user_session WHERE hashed_refresh_token = $1`,
+		`SELECT id, user_id, client_id, authenticated_at, created_at, expires_at FROM user_session WHERE hashed_refresh_token = $1`,
 		[]any{hashedRefreshToken[:]},
-		&id, &userId, &clientId, &createdAt, &expiresAt,
+		&id, &userId, &clientId, &authenticatedAt, &createdAt, &expiresAt,
 	)
 	if !found || err != nil {
 		return nil, err
 	}
-	session := &entities.UserSession{HashedRefreshToken: hashedRefreshToken, CreatedAt: createdAt, ExpiresAt: expiresAt}
+	session := &entities.UserSession{HashedRefreshToken: hashedRefreshToken, AuthenticatedAt: authenticatedAt, CreatedAt: createdAt, ExpiresAt: expiresAt}
 	if err := errors.Join(
 		copyExact(session.Id[:], id),
 		copyExact(session.UserId[:], userId),
@@ -371,10 +371,10 @@ type userSessionWriteRepository struct {
 func (r userSessionWriteRepository) Create(item *entities.UserSession) {
 	session := *item
 	r.t.add(statement{
-		sql: `INSERT INTO user_session (id, user_id, client_id, hashed_refresh_token, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		sql: `INSERT INTO user_session (id, user_id, client_id, hashed_refresh_token, authenticated_at, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
 		args: []any{
 			session.Id[:], session.UserId[:], session.ClientId[:], session.HashedRefreshToken[:],
-			session.CreatedAt, session.ExpiresAt,
+			session.AuthenticatedAt, session.CreatedAt, session.ExpiresAt,
 		},
 	})
 }

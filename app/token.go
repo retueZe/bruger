@@ -113,7 +113,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 			return ErrTokenUserNotFound
 		}
 
-		tokens, err = s.sign(ctx, client, user, code.Nonce, now)
+		tokens, err = s.sign(ctx, client, user, code.Nonce, code.CreatedAt, now)
 		if err != nil {
 			return err
 		}
@@ -124,6 +124,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 				UserId:             user.Id,
 				ClientId:           client.Id,
 				HashedRefreshToken: sha256.Sum256(refreshToken[:]),
+				AuthenticatedAt:    code.CreatedAt,
 				CreatedAt:          now,
 			}
 			session.ExpiresAt = session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
@@ -190,7 +191,7 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 			return revokeUserSession(ctx, conn, session.Id, ErrTokenUserNotFound)
 		}
 
-		tokens, err = s.sign(ctx, client, user, "", now)
+		tokens, err = s.sign(ctx, client, user, "", session.AuthenticatedAt, now)
 		if err != nil {
 			return err
 		}
@@ -247,11 +248,12 @@ type idTokenClaims struct {
 	IssuedAt      int64  `json:"iat"`
 	Expires       int64  `json:"exp"`
 	Nonce         string `json:"nonce,omitempty"`
+	AuthTime      int64  `json:"auth_time"`
 	Email         string `json:"email"`
 	EmailVerified bool   `json:"email_verified"`
 }
 
-func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *entities.User, nonce string, now time.Time) (*TokenSet, error) {
+func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *entities.User, nonce string, authTime, now time.Time) (*TokenSet, error) {
 	subject := jwtEncoding.EncodeToString(user.Id[:])
 	clientId := jwtEncoding.EncodeToString(client.Id[:])
 	jwtId := s.random.GenerateToken()
@@ -275,6 +277,7 @@ func (s *TokenService) sign(ctx context.Context, client *entities.Client, user *
 		IssuedAt:      now.Unix(),
 		Expires:       now.Add(s.lifetimes.IdToken).Unix(),
 		Nonce:         nonce,
+		AuthTime:      authTime.Unix(),
 		Email:         user.Email,
 		EmailVerified: true,
 	})

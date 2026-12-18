@@ -10,6 +10,7 @@ type UserSession struct {
 	UserId             valueobjects.UserId
 	ClientId           valueobjects.ClientId
 	HashedRefreshToken valueobjects.Sha256Hash
+	AuthenticatedAt    time.Time
 	CreatedAt          time.Time
 	ExpiresAt          time.Time
 }
