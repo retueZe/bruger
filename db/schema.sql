@@ -55,7 +55,7 @@ CREATE TABLE authorization_session (
     email_encrypted_dek BYTEA,
     user_id BYTEA CHECK (octet_length(user_id) = 12),
     hashed_email_code BYTEA CHECK (octet_length(hashed_email_code) = 32),
-    email_code_activation_attempt_count BIGINT NOT NULL DEFAULT 0 CHECK (email_code_activation_attempt_count BETWEEN 0 AND 4294967295),
+    email_code_activation_attempt_count SMALLINT NOT NULL DEFAULT 0 CHECK (email_code_activation_attempt_count >= 0),
     authenticator_challenge BYTEA NOT NULL CHECK (octet_length(authenticator_challenge) = 32),
     created_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
