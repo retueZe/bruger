@@ -526,7 +526,7 @@ func (r authorizationSessionReadRepository) get(ctx context.Context, sql string,
 	var (
 		hashedId, userId, hashedEmailCode, authenticatorChallenge []byte
 		env, emailEnv                                             envelope
-		attemptCount                                              int64
+		attemptCount                                              uint32
 		createdAt, expiresAt                                      time.Time
 	)
 	found, err := r.c.get(ctx, sql, []any{key},
@@ -536,7 +536,7 @@ func (r authorizationSessionReadRepository) get(ctx context.Context, sql string,
 	if !found || err != nil {
 		return nil, err
 	}
-	session := &entities.AuthorizationSession{CreatedAt: createdAt, ExpiresAt: expiresAt}
+	session := &entities.AuthorizationSession{EmailCodeActivationAttemptCount: attemptCount, CreatedAt: createdAt, ExpiresAt: expiresAt}
 	if err := errors.Join(
 		copyExact(session.HashedId[:], hashedId),
 		copyExact(session.AuthenticatorChallenge[:], authenticatorChallenge),
@@ -547,9 +547,6 @@ func (r authorizationSessionReadRepository) get(ctx context.Context, sql string,
 		return nil, err
 	}
 	if session.HashedEmailCode, err = optionalSha256Hash(hashedEmailCode); err != nil {
-		return nil, err
-	}
-	if session.EmailCodeActivationAttemptCount, err = toUint32(attemptCount); err != nil {
 		return nil, err
 	}
 
@@ -610,7 +607,7 @@ func (r authorizationSessionWriteRepository) Create(item *entities.Authorization
 			sql: `INSERT INTO authorization_session (hashed_id, encrypted_data, encrypted_dek, email_encrypted_data, email_encrypted_dek, user_id, hashed_email_code, email_code_activation_attempt_count, authenticator_challenge, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 			args: []any{
 				session.HashedId[:], env.encryptedData, env.encryptedDek, emailEnv.encryptedData, emailEnv.encryptedDek,
-				userId, hashedEmailCode, int64(session.EmailCodeActivationAttemptCount), session.AuthenticatorChallenge[:],
+				userId, hashedEmailCode, session.EmailCodeActivationAttemptCount, session.AuthenticatorChallenge[:],
 				session.CreatedAt, session.ExpiresAt,
 			},
 		}, nil
