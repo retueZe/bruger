@@ -668,7 +668,7 @@ type emailVerificationWindowReadRepository struct {
 
 func (r emailVerificationWindowReadRepository) Get(ctx context.Context, hashedRecipient valueobjects.Sha256Hash, length time.Duration, start time.Time) (*entities.EmailVerificationWindow, error) {
 	var (
-		sendCount            int64
+		sendCount            uint32
 		createdAt, expiresAt time.Time
 	)
 	found, err := r.c.get(ctx,
@@ -683,11 +683,9 @@ func (r emailVerificationWindowReadRepository) Get(ctx context.Context, hashedRe
 		HashedRecipient: hashedRecipient,
 		Length:          length,
 		Start:           start,
+		SendCount:       sendCount,
 		CreatedAt:       createdAt,
 		ExpiresAt:       expiresAt,
-	}
-	if window.SendCount, err = toUint32(sendCount); err != nil {
-		return nil, err
 	}
 	return window, nil
 }

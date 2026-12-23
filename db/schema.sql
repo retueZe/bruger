@@ -66,7 +66,7 @@ CREATE TABLE email_verification_window (
     hashed_recipient BYTEA NOT NULL CHECK (octet_length(hashed_recipient) = 32),
     window_seconds INTEGER NOT NULL CHECK (window_seconds > 0),
     window_start TIMESTAMPTZ NOT NULL,
-    send_count BIGINT NOT NULL CHECK (send_count BETWEEN 1 AND 4294967295),
+    send_count SMALLINT NOT NULL CHECK (send_count >= 1),
     created_at TIMESTAMPTZ NOT NULL,
     expires_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (hashed_recipient, window_seconds, window_start)
