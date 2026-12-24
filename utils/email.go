@@ -38,11 +38,11 @@ func NormalizeEmail(email string) string {
 }
 
 func CanonicalEmail(email string) string {
-	at := strings.LastIndexByte(email, '@')
-	if at < 0 {
+	before, after, ok := strings.CutLast(email, "@")
+	if !ok {
 		return strings.ToLower(email)
 	}
-	local, domain := strings.ToLower(email[:at]), strings.ToLower(email[at+1:])
+	local, domain := strings.ToLower(before), strings.ToLower(after)
 	if plus := strings.IndexByte(local, '+'); plus > 0 {
 		local = local[:plus]
 	}
