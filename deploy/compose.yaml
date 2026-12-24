@@ -16,7 +16,7 @@ x-database-url: &database-url postgres://yugabyte@yugabytedb:5433/yugabyte?sslmo
 
 services:
   yugabytedb:
-    image: yugabytedb/yugabyte:2025.2.9.1-b3
+    image: yugabytedb/yugabyte:2025.2.9.1-b3@sha256:197b807e08b59bed2137a050477d0b995fbec45330659d9f0e3ee40ab4c12c34
     hostname: yugabytedb
     command:
       - /home/yugabyte/bin/yugabyted
@@ -34,7 +34,7 @@ services:
       start_period: 20s
 
   seed:
-    image: yugabytedb/yugabyte:2025.2.9.1-b3
+    image: yugabytedb/yugabyte:2025.2.9.1-b3@sha256:197b807e08b59bed2137a050477d0b995fbec45330659d9f0e3ee40ab4c12c34
     depends_on:
       yugabytedb:
         condition: service_healthy
@@ -45,7 +45,7 @@ services:
       - ./seed.sql:/deploy/seed.sql:ro
 
   localstack:
-    image: localstack/localstack:4.14
+    image: localstack/localstack:4.14@sha256:3ebc37595918b8accb852f8048fef2aff047d465167edd655528065b07bc364a
     environment:
       SERVICES: s3,kms
       LOCALSTACK_AUTH_TOKEN: ${LOCALSTACK_AUTH_TOKEN:-}
@@ -69,7 +69,7 @@ services:
       DATA_KEY_MATERIAL: adW57gzarw6w4W27rbxaUGo7x04SqxFD2ylz2in+NRc=
 
   mailpit:
-    image: axllent/mailpit:v1.35.1
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
     ports:
       - 127.0.0.1:8001:8025
 
@@ -121,7 +121,7 @@ services:
       DATABASE_URL: *database-url
 
   ofelia:
-    image: mcuadros/ofelia:0.3.23
+    image: mcuadros/ofelia:0.3.23@sha256:75c3a3d7ddeb99bc1545a4955155019f0444f6e6d6f812f4e3304bfae8e67304
     depends_on:
       cleanup:
         condition: service_completed_successfully
@@ -130,7 +130,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 
   proxy:
-    image: nginx:1.30.9-alpine
+    image: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
     depends_on:
       backend:
         condition: service_healthy
