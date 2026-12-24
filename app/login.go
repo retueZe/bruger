@@ -4,6 +4,7 @@ import (
 	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
+	"bruger/utils"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -33,6 +34,8 @@ var (
 	ErrLoginUserAlreadyExists          = errors.New("login service: user already exists")
 	ErrLoginCredentialRejected         = errors.New("login service: credential rejected")
 	ErrLoginCredentialAlreadyExists    = errors.New("login service: credential already exists")
+	ErrLoginEmailChanged               = errors.New("login service: account email changed")
+	ErrLoginAccountCreatedConcurrently = errors.New("login service: account created concurrently")
 )
 
 type LoginParams struct {
@@ -88,13 +91,28 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 		var newUser *entities.User
 		var credential *entities.Credential
 		var authData valueobjects.AuthenticatorData
-		if params.UserId == nil {
-			newUser, credential, err = s.verifyRegistration(params, session, now)
+		isRegistration := params.UserId == nil
+		if isRegistration {
+			credential, err = s.verifyRegistration(params, session, now)
+			if err != nil {
+				return err
+			}
+			userExists, err := s.verifySessionUser(ctx, conn, session)
+			if err != nil {
+				return err
+			}
+			if !userExists {
+				newUser = &entities.User{
+					Id:        *session.UserId,
+					Email:     *session.Email,
+					CreatedAt: now,
+				}
+			}
 		} else {
 			authData, credential, err = s.verifyAssertion(ctx, conn, params, session, now)
-		}
-		if err != nil {
-			return err
+			if err != nil {
+				return err
+			}
 		}
 
 		for range 5 {
@@ -104,6 +122,8 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 				tx.AuthorizationSession().Delete(session.HashedId)
 				if newUser != nil {
 					tx.User().Create(newUser)
+				}
+				if isRegistration {
 					tx.Credential().Create(credential)
 				} else {
 					tx.Credential().RecordAssertion(credential)
@@ -139,7 +159,15 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 				if existingUser != nil {
 					return ErrLoginUserAlreadyExists
 				}
-				// credential with the same user ID can't exist if user does not exist
+				emailOwner, err := conn.User().GetByEmail(ctx, newUser.Email)
+				if err != nil {
+					return err
+				}
+				if emailOwner != nil {
+					return ErrLoginAccountCreatedConcurrently
+				}
+			}
+			if isRegistration {
 				existingCredential, err := conn.Credential().Get(ctx, credential.Id)
 				if err != nil {
 					return err
@@ -193,33 +221,43 @@ func (s *LoginService) assertCredential(ctx context.Context, conn ports.DbConnec
 	return credential, nil
 }
 
-func (s *LoginService) verifyRegistration(params LoginParams, session *entities.AuthorizationSession, now time.Time) (*entities.User, *entities.Credential, error) {
+// verifySessionUser reports whether the user the session was verified for already
+// exists. An existing user must still have the email the session has verified.
+func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (bool, error) {
+	user, err := conn.User().Get(ctx, *session.UserId)
+	if err != nil {
+		return false, err
+	}
+	if user == nil {
+		return false, nil
+	}
+	if utils.NormalizeEmail(user.Email) != utils.NormalizeEmail(*session.Email) {
+		return false, ErrLoginEmailChanged
+	}
+	return true, nil
+}
+
+func (s *LoginService) verifyRegistration(params LoginParams, session *entities.AuthorizationSession, now time.Time) (*entities.Credential, error) {
 	if !session.IsEmailVerified() {
-		return nil, nil, ErrLoginEmailNotVerified
+		return nil, ErrLoginEmailNotVerified
 	}
 	if err := s.verifyClientData(params.ClientDataJson, valueobjects.ClientDataTypeCreate, session); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	authData, err := s.verifyAuthenticatorData(params.AuthenticatorData)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if authData.CredentialId == nil || !bytes.Equal(authData.CredentialId, params.CredentialId) {
-		return nil, nil, ErrLoginCredentialIdMismatch
+		return nil, ErrLoginCredentialIdMismatch
 	}
 	if params.PasskeyMethod == nil {
-		return nil, nil, ErrLoginUnsupportedPasskeyMethod
+		return nil, ErrLoginUnsupportedPasskeyMethod
 	}
 	if err := params.PasskeyMethod.ValidatePublicKey(params.PublicKey); err != nil {
-		return nil, nil, fmt.Errorf("%w: %w", ErrLoginPasskeyMethodMismatch, err)
+		return nil, fmt.Errorf("%w: %w", ErrLoginPasskeyMethodMismatch, err)
 	}
-	user := &entities.User{
-		Id:        *session.UserId,
-		Email:     *session.Email,
-		CreatedAt: now,
-	}
-	credential := entities.NewCredential(user.Id, authData, *params.PasskeyMethod, params.PublicKey, now)
-	return user, credential, nil
+	return entities.NewCredential(*session.UserId, authData, *params.PasskeyMethod, params.PublicKey, now), nil
 }
 
 func (s *LoginService) verifyClientData(raw []byte, ceremony valueobjects.ClientDataType, session *entities.AuthorizationSession) error {

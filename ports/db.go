@@ -32,9 +32,11 @@ type ClientReadRepository interface {
 }
 type UserReadRepository interface {
 	Get(ctx context.Context, id valueobjects.UserId) (*entities.User, error)
+	GetByEmail(ctx context.Context, email string) (*entities.User, error)
 }
 type CredentialReadRepository interface {
 	Get(ctx context.Context, id []byte) (*entities.Credential, error)
+	ListIdsByUser(ctx context.Context, userId valueobjects.UserId) ([][]byte, error)
 }
 type UserSessionReadRepository interface {
 	Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error)

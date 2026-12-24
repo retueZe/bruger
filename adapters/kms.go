@@ -19,6 +19,7 @@ var _ ports.KmsClient = (*AwsKmsClient)(nil)
 type kmsApi interface {
 	GenerateDataKey(ctx context.Context, params *kms.GenerateDataKeyInput, optFns ...func(*kms.Options)) (*kms.GenerateDataKeyOutput, error)
 	Decrypt(ctx context.Context, params *kms.DecryptInput, optFns ...func(*kms.Options)) (*kms.DecryptOutput, error)
+	GenerateMac(ctx context.Context, params *kms.GenerateMacInput, optFns ...func(*kms.Options)) (*kms.GenerateMacOutput, error)
 }
 
 type DekCacheLimits struct {
@@ -29,7 +30,8 @@ type DekCacheLimits struct {
 
 type AwsKmsClient struct {
 	api          kmsApi
-	keyId        string
+	dataKeyId    string
+	macKeyId     string
 	timeProvider ports.TimeProvider
 	limits       DekCacheLimits
 	generating   chan struct{}
@@ -53,17 +55,18 @@ type cachedDek struct {
 	expiresAt    time.Time
 }
 
-func NewAwsKmsClient(api *kms.Client, keyId string, timeProvider ports.TimeProvider, limits DekCacheLimits) (*AwsKmsClient, error) {
-	return newAwsKmsClient(api, keyId, timeProvider, limits)
+func NewAwsKmsClient(api *kms.Client, dataKeyId, macKeyId string, timeProvider ports.TimeProvider, limits DekCacheLimits) (*AwsKmsClient, error) {
+	return newAwsKmsClient(api, dataKeyId, macKeyId, timeProvider, limits)
 }
 
-func newAwsKmsClient(api kmsApi, keyId string, timeProvider ports.TimeProvider, limits DekCacheLimits) (*AwsKmsClient, error) {
+func newAwsKmsClient(api kmsApi, dataKeyId, macKeyId string, timeProvider ports.TimeProvider, limits DekCacheLimits) (*AwsKmsClient, error) {
 	if limits.MaxAge <= 0 || limits.MaxUses == 0 || limits.MaxEntries <= 0 {
 		return nil, errors.New("dek cache limits must be positive")
 	}
 	return &AwsKmsClient{
 		api:          api,
-		keyId:        keyId,
+		dataKeyId:    dataKeyId,
+		macKeyId:     macKeyId,
 		timeProvider: timeProvider,
 		limits:       limits,
 		generating:   make(chan struct{}, 1),
@@ -87,7 +90,7 @@ func (c *AwsKmsClient) GenerateDek(ctx context.Context) ([]byte, []byte, error) 
 	}
 
 	out, err := c.api.GenerateDataKey(ctx, &kms.GenerateDataKeyInput{
-		KeyId:   aws.String(c.keyId),
+		KeyId:   aws.String(c.dataKeyId),
 		KeySpec: types.DataKeySpecAes256,
 	})
 	if err != nil {
@@ -117,7 +120,7 @@ func (c *AwsKmsClient) Decrypt(ctx context.Context, encryptedDek []byte) ([]byte
 	}
 	out, err := c.api.Decrypt(ctx, &kms.DecryptInput{
 		CiphertextBlob: encryptedDek,
-		KeyId:          aws.String(c.keyId),
+		KeyId:          aws.String(c.dataKeyId),
 	})
 	if err != nil {
 		return nil, err
@@ -128,6 +131,18 @@ func (c *AwsKmsClient) Decrypt(ctx context.Context, encryptedDek []byte) ([]byte
 	defer c.mu.Unlock()
 	c.storeLocked(encryptedDek, out.Plaintext, c.timeProvider.Now())
 	return slices.Clone(out.Plaintext), nil
+}
+
+func (c *AwsKmsClient) GenerateMac(ctx context.Context, message []byte) ([]byte, error) {
+	out, err := c.api.GenerateMac(ctx, &kms.GenerateMacInput{
+		KeyId:        aws.String(c.macKeyId),
+		MacAlgorithm: types.MacAlgorithmSpecHmacSha256,
+		Message:      message,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out.Mac, nil
 }
 
 func (c *AwsKmsClient) useCurrent() ([]byte, []byte, bool) {

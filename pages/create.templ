@@ -6,33 +6,53 @@ import (
 )
 
 type CreateProps struct {
-	Brand      string
-	Email      string
-	RpId       string
-	Challenge  string
-	UserId     string
-	Algorithms string
+	Brand              string
+	Email              string
+	RpId               string
+	Challenge          string
+	UserId             string
+	UserExists         bool
+	Algorithms         string
+	ExcludeCredentials string
 }
 
 templ Create(props CreateProps) {
-	@layouts.DefaultLayout(props.Brand, "Create user", "create") {
-		<h1>Create your passkey</h1>
-		<p class="muted">{ props.Email } is verified. Create a passkey on this device to finish.</p>
+	@layouts.DefaultLayout(props.Brand, "Create passkey", "create") {
+		if props.UserExists {
+			<h1>Add a passkey to your account</h1>
+			<p class="muted">{ props.Email } is verified and already has an account. Create a passkey on this device to add it to that account.</p>
+		} else {
+			<h1>Create your account</h1>
+			<p class="muted">{ props.Email } is verified. Create a passkey on this device to finish.</p>
+		}
 		@components.PasskeyForm(components.PasskeyProps{
-			Ceremony:   components.PasskeyCeremonyCreate,
-			Label:      "Create passkey",
-			RpId:       props.RpId,
-			Challenge:  props.Challenge,
-			UserId:     props.UserId,
-			UserName:   props.Email,
-			Algorithms: props.Algorithms,
-			RpName:     props.Brand,
+			Ceremony:           components.PasskeyCeremonyCreate,
+			ButtonKind:         "primary",
+			Label:              "Create passkey",
+			RpId:               props.RpId,
+			Challenge:          props.Challenge,
+			UserId:             props.UserId,
+			UserName:           props.Email,
+			Algorithms:         props.Algorithms,
+			ExcludeCredentials: props.ExcludeCredentials,
+			RpName:             props.Brand,
 		})
+		if props.UserExists {
+			<p class="divider">or</p>
+			<p class="muted">Already have a passkey on this device? Use it to sign in.</p>
+			@components.PasskeyForm(components.PasskeyProps{
+				Ceremony:   components.PasskeyCeremonyGet,
+				ButtonKind: "secondary",
+				Label:      "Use passkey",
+				RpId:       props.RpId,
+				Challenge:  props.Challenge,
+			})
+		}
 	}
 }
 
 templ CreateError(brand string, message string) {
-	@layouts.DefaultLayout(brand, "Create user", "create") {
+	@layouts.DefaultLayout(brand, "Create passkey", "create") {
 		<h1>Create your passkey</h1>
 		<p class="form-error" role="alert">{ message }</p>
 	}

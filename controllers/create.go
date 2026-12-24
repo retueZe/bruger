@@ -44,7 +44,7 @@ func (c *CreateController) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session, err := c.service.Create(r.Context(), sessionId, code)
+	result, err := c.service.Create(r.Context(), sessionId, code)
 	if err != nil {
 		log.Printf("create: %v", err)
 		message, ok := createErrorMessage(err)
@@ -55,19 +55,21 @@ func (c *CreateController) Get(w http.ResponseWriter, r *http.Request) {
 		c.renderError(w, r, message)
 		return
 	}
-	if !session.IsEmailVerified() {
-		log.Printf("create: activated session has no verified email")
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
-		return
-	}
 
+	session := result.Session
+	credentialIds := make([]string, len(result.CredentialIds))
+	for i, id := range result.CredentialIds {
+		credentialIds[i] = base64Url.EncodeToString(id)
+	}
 	render(w, r, http.StatusOK, pages.Create(pages.CreateProps{
-		Brand:      c.brand,
-		Email:      *session.Email,
-		RpId:       c.rpId,
-		Challenge:  base64Url.EncodeToString(session.AuthenticatorChallenge[:]),
-		UserId:     base64Url.EncodeToString(session.UserId[:]),
-		Algorithms: passkeyAlgorithms(),
+		Brand:              c.brand,
+		Email:              *session.Email,
+		RpId:               c.rpId,
+		Challenge:          base64Url.EncodeToString(session.AuthenticatorChallenge[:]),
+		UserId:             base64Url.EncodeToString(session.UserId[:]),
+		UserExists:         result.UserExists,
+		Algorithms:         passkeyAlgorithms(),
+		ExcludeCredentials: strings.Join(credentialIds, ","),
 	}))
 }
 

@@ -16,10 +16,13 @@ const (
 	sessionExpiredMessage    = "Your sign-in session has expired. Go back to the app and sign in again."
 	unreadablePasskeyMessage = "Your passkey response couldn't be read. Please try again."
 	unverifiedPasskeyMessage = "Your passkey couldn't be verified. Please try again."
-	unknownPasskeyMessage    = "This passkey isn't registered here. Create an account with your email first."
+	unknownPasskeyMessage    = "This passkey isn't registered here. Use your email to create a new one."
+	outdatedPageMessage      = "This page is out of date. Continue in the tab you opened from the email link, or go back to the app and sign in again."
 	userNotVerifiedMessage   = "Your device didn't confirm it's you. Try again and unlock it with your PIN, fingerprint or face."
 	emailNotVerifiedMessage  = "Verify your email before creating a passkey."
 	rejectedPasskeyMessage   = "This passkey can't be used to sign in anymore. Use a different passkey."
+	emailChangedMessage      = "This account now uses a different email. Go back to the app and sign in again."
+	accountCreatedMessage    = "An account for this email was just created. Sign in, or open a new email link to add this device."
 )
 
 type LoginController struct {
@@ -144,6 +147,8 @@ func loginErrorMessage(err error) (string, bool) {
 	switch {
 	case utils.IsAny(err, app.ErrLoginSessionNotFound, app.ErrLoginSessionExpired, app.ErrLoginClientNotFound):
 		return sessionExpiredMessage, true
+	case errors.Is(err, app.ErrLoginChallengeMismatch):
+		return outdatedPageMessage, true
 	case errors.Is(err, app.ErrLoginCredentialNotFound):
 		return unknownPasskeyMessage, true
 	case errors.Is(err, app.ErrLoginUserNotVerified):
@@ -152,11 +157,14 @@ func loginErrorMessage(err error) (string, bool) {
 		return emailNotVerifiedMessage, true
 	case errors.Is(err, app.ErrLoginCredentialRejected):
 		return rejectedPasskeyMessage, true
+	case errors.Is(err, app.ErrLoginEmailChanged):
+		return emailChangedMessage, true
+	case errors.Is(err, app.ErrLoginAccountCreatedConcurrently):
+		return accountCreatedMessage, true
 	case utils.IsAny(err,
 		app.ErrLoginMalformedClientData,
 		app.ErrLoginMalformedAuthenticatorData,
 		app.ErrLoginCeremonyMismatch,
-		app.ErrLoginChallengeMismatch,
 		app.ErrLoginOriginMismatch,
 		app.ErrLoginRpIdMismatch,
 		app.ErrLoginInvalidSignature,

@@ -8,19 +8,21 @@ const (
 )
 
 type PasskeyProps struct {
-	Ceremony   PasskeyCeremony
-	Label      string
-	RpId       string
-	Challenge  string
-	UserId     string
-	UserName   string
-	Algorithms string
-	RpName     string
+	Ceremony           PasskeyCeremony
+	ButtonKind         string
+	Label              string
+	RpId               string
+	Challenge          string
+	UserId             string
+	UserName           string
+	Algorithms         string
+	ExcludeCredentials string
+	RpName             string
 }
 
 templ PasskeyForm(props PasskeyProps) {
 	<form class="passkey-form" hx-post="/login" hx-trigger="passkey" hx-target="find .form-error" hx-swap="innerHTML" hx-disabled-elt="find button">
-		@Button("primary", passkeyButtonAttributes(props)) {
+		@Button(props.ButtonKind, passkeyButtonAttributes(props)) {
 			{ props.Label }
 		}
 		<p class="form-error" role="alert"></p>
@@ -43,6 +45,7 @@ func passkeyButtonAttributes(props PasskeyProps) templ.Attributes {
 		attrs["data-user-id"] = props.UserId
 		attrs["data-user-name"] = props.UserName
 		attrs["data-algorithms"] = props.Algorithms
+		attrs["data-exclude-credentials"] = props.ExcludeCredentials
 	}
 	return attrs
 }

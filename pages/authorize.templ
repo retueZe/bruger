@@ -24,17 +24,18 @@ templ Authorize(props AuthorizeProps) {
 	@layouts.DefaultLayout(props.Brand, "Authorize", "authorize") {
 		<h1>Sign in to { props.ClientName }</h1>
 		<section>
-			<p class="muted">New here? Enter your email and we'll send you a link to create a passkey.</p>
+			<p class="muted">New here, or lost your passkey? Enter your email and we'll send you a link to create one.</p>
 			@EmailForm(EmailFormProps{})
 		</section>
 		<p class="divider">or</p>
 		<section>
 			<p class="muted">Already have a passkey? Use it to sign in.</p>
 			@components.PasskeyForm(components.PasskeyProps{
-				Ceremony:  components.PasskeyCeremonyGet,
-				Label:     "Use passkey",
-				RpId:      props.RpId,
-				Challenge: props.Challenge,
+				Ceremony:   components.PasskeyCeremonyGet,
+				ButtonKind: "primary",
+				Label:      "Use passkey",
+				RpId:       props.RpId,
+				Challenge:  props.Challenge,
 			})
 		</section>
 	}

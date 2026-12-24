@@ -9,6 +9,7 @@ CREATE TABLE client (
 
 CREATE TABLE "user" (
     id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
+    email_mac BYTEA NOT NULL UNIQUE CHECK (octet_length(email_mac) = 32),
     encrypted_data BYTEA NOT NULL,
     encrypted_dek BYTEA NOT NULL,
     created_at TIMESTAMPTZ NOT NULL
@@ -75,6 +76,8 @@ CREATE TABLE email_verification_window (
 CREATE UNIQUE INDEX authorization_session_hashed_email_code_key
     ON authorization_session (hashed_email_code)
     WHERE hashed_email_code IS NOT NULL;
+
+CREATE INDEX credential_user_id_idx ON credential (user_id);
 
 CREATE INDEX user_session_expires_at_idx ON user_session (expires_at ASC);
 

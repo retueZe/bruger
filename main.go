@@ -160,6 +160,7 @@ type settings struct {
 	emailFrom             mail.Address
 	databaseUrl           string
 	kmsDataKeyId          string
+	kmsMacKeyId           string
 	kmsSigningKeyId       string
 	tokenSigningAlgorithm string
 	tokenKeyId            string
@@ -185,6 +186,7 @@ func loadSettings() (settings, error) {
 		brandName:             required("BRAND_NAME"),
 		databaseUrl:           required("DATABASE_URL"),
 		kmsDataKeyId:          required("KMS_DATA_KEY_ID"),
+		kmsMacKeyId:           required("KMS_MAC_KEY_ID"),
 		kmsSigningKeyId:       required("KMS_SIGNING_KEY_ID"),
 		tokenSigningAlgorithm: optional("TOKEN_SIGNING_ALGORITHM", adapters.TokenAlgorithmEs256),
 		tokenKeyId:            required("TOKEN_KEY_ID"),
@@ -208,6 +210,9 @@ func loadSettings() (settings, error) {
 	}
 	if originHost != s.rpId && !strings.HasSuffix(originHost, "."+s.rpId) {
 		return settings{}, fmt.Errorf("RP_ID: %s is not %s or its subdomain", originHost, s.rpId)
+	}
+	if strings.Contains(s.kmsMacKeyId, "alias/") {
+		return settings{}, errors.New("KMS_MAC_KEY_ID: must be a key ID or key ARN, not an alias")
 	}
 	if !isDisplayText(s.brandName) {
 		return settings{}, errors.New("BRAND_NAME: must be printable text without surrounding spaces")
@@ -329,7 +334,7 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	kmsApi := kms.NewFromConfig(awsConfig)
 	timeProvider := adapters.NewSystemTimeProvider()
 
-	kmsClient, err := adapters.NewAwsKmsClient(kmsApi, s.kmsDataKeyId, timeProvider, adapters.DekCacheLimits{
+	kmsClient, err := adapters.NewAwsKmsClient(kmsApi, s.kmsDataKeyId, s.kmsMacKeyId, timeProvider, adapters.DekCacheLimits{
 		MaxAge:     5 * time.Minute,
 		MaxUses:    1 << 20,
 		MaxEntries: 10_000,
@@ -339,6 +344,13 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	}
 	if _, _, err := kmsClient.GenerateDek(ctx); err != nil {
 		return nil, fmt.Errorf("generating data key with %s: %w", s.kmsDataKeyId, err)
+	}
+	if _, err := kmsClient.GenerateMac(ctx, []byte("startup")); err != nil {
+		return nil, fmt.Errorf("generating MAC with %s: %w", s.kmsMacKeyId, err)
+	}
+	dbClient := adapters.NewYsqlClient(pool, kmsClient)
+	if err := dbClient.CheckEmailMac(ctx); err != nil {
+		return nil, fmt.Errorf("checking user email MACs with %s: %w", s.kmsMacKeyId, err)
 	}
 
 	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
@@ -359,7 +371,7 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	}
 
 	return &dependencies{
-		dbClient:     adapters.NewYsqlClient(pool, kmsClient),
+		dbClient:     dbClient,
 		emailClient:  emailClient,
 		relay:        utils.NewRelay(emailRelayBacklog, emailRelayConcurrency),
 		emailBudget:  utils.NewTokenBucket(emailBudgetBurst, emailBudgetRefill, timeProvider.Now),

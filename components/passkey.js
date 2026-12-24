@@ -30,6 +30,7 @@
                     rp: { id: data.rpId, name: data.rpName },
                     user: { id: decode(data.userId), name: data.userName, displayName: data.userName },
                     pubKeyCredParams: data.algorithms.split(',').map(alg => ({ type: 'public-key', alg: Number(alg) })),
+                    excludeCredentials: data.excludeCredentials.split(',').filter(Boolean).map(id => ({ type: 'public-key', id: decode(id) })),
                     authenticatorSelection: {
                         residentKey: 'required',
                         requireResidentKey: true,
@@ -50,9 +51,11 @@
         },
     }
 
-    const errorMessage = error => error?.name === 'NotAllowedError'
-        ? 'The passkey request was cancelled or timed out.'
-        : 'Your passkey could not be used. Please try again.'
+    const errorMessages = {
+        NotAllowedError: 'The passkey request was cancelled or timed out.',
+        InvalidStateError: 'This device already has a passkey for this account. Sign in instead.',
+    }
+    const errorMessage = error => errorMessages[error?.name] ?? 'Your passkey could not be used. Please try again.'
 
     const setField = (form, name, value) => {
         let input = form.elements.namedItem(name)

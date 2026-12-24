@@ -4,6 +4,8 @@ import (
 	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
+	"bruger/utils"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -17,6 +19,8 @@ import (
 
 var _ ports.DbClient = (*YsqlClient)(nil)
 
+var errEmailMacMismatch = errors.New("stored email MAC does not match the configured MAC key")
+
 type YsqlClient struct {
 	pool *pgxpool.Pool
 	kms  ports.KmsClient
@@ -29,6 +33,41 @@ func NewYsqlClient(pool *pgxpool.Pool, kms ports.KmsClient) *YsqlClient {
 func (c *YsqlClient) Connect(ctx context.Context, cb func(conn ports.DbConnection) error) error {
 	return c.pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
 		return cb(&ysqlConnection{conn, c.kms})
+	})
+}
+
+// CheckEmailMac fails if the MAC key or the email normalization no longer match
+// the stored users. Lookups by email would then miss them without any error.
+func (c *YsqlClient) CheckEmailMac(ctx context.Context) error {
+	return c.pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
+		var (
+			id, storedMac []byte
+			env           envelope
+			userId        valueobjects.UserId
+			data          userData
+		)
+		found, err := (&ysqlConnection{conn, c.kms}).get(ctx,
+			`SELECT id, email_mac, encrypted_data, encrypted_dek FROM "user" LIMIT 1`,
+			nil,
+			&id, &storedMac, &env.encryptedData, &env.encryptedDek,
+		)
+		if !found || err != nil {
+			return err
+		}
+		if err := copyExact(userId[:], id); err != nil {
+			return err
+		}
+		if err := openEnvelope(ctx, c.kms, userAad(userId), env, &data); err != nil {
+			return err
+		}
+		mac, err := userEmailMac(ctx, c.kms, data.Email)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(mac, storedMac) {
+			return errEmailMacMismatch
+		}
+		return nil
 	})
 }
 
@@ -229,28 +268,53 @@ func userAad(id valueobjects.UserId) []byte {
 	return associatedData("user", "encrypted_data", id[:])
 }
 
+func userEmailMac(ctx context.Context, kms ports.KmsClient, email string) ([]byte, error) {
+	mac, err := kms.GenerateMac(ctx, []byte(utils.NormalizeEmail(email)))
+	if err != nil {
+		return nil, fmt.Errorf("generating email mac: %w", err)
+	}
+	return mac, nil
+}
+
+const selectUser = `SELECT id, encrypted_data, encrypted_dek, created_at FROM "user"`
+
 type userReadRepository struct {
 	c *ysqlConnection
 }
 
 func (r userReadRepository) Get(ctx context.Context, id valueobjects.UserId) (*entities.User, error) {
+	return r.get(ctx, selectUser+` WHERE id = $1`, id[:])
+}
+
+func (r userReadRepository) GetByEmail(ctx context.Context, email string) (*entities.User, error) {
+	mac, err := userEmailMac(ctx, r.c.kms, email)
+	if err != nil {
+		return nil, err
+	}
+	return r.get(ctx, selectUser+` WHERE email_mac = $1`, mac)
+}
+
+func (r userReadRepository) get(ctx context.Context, sql string, key []byte) (*entities.User, error) {
 	var (
-		env       envelope
-		createdAt time.Time
+		id   []byte
+		env  envelope
+		data userData
+		user entities.User
 	)
-	found, err := r.c.get(ctx,
-		`SELECT encrypted_data, encrypted_dek, created_at FROM "user" WHERE id = $1`,
-		[]any{id[:]},
-		&env.encryptedData, &env.encryptedDek, &createdAt,
+	found, err := r.c.get(ctx, sql, []any{key},
+		&id, &env.encryptedData, &env.encryptedDek, &user.CreatedAt,
 	)
 	if !found || err != nil {
 		return nil, err
 	}
-	var data userData
-	if err := openEnvelope(ctx, r.c.kms, userAad(id), env, &data); err != nil {
+	if err := copyExact(user.Id[:], id); err != nil {
 		return nil, err
 	}
-	return &entities.User{Id: id, Email: data.Email, CreatedAt: createdAt}, nil
+	if err := openEnvelope(ctx, r.c.kms, userAad(user.Id), env, &data); err != nil {
+		return nil, err
+	}
+	user.Email = data.Email
+	return &user, nil
 }
 
 type userWriteRepository struct {
@@ -260,13 +324,17 @@ type userWriteRepository struct {
 func (r userWriteRepository) Create(item *entities.User) {
 	user := *item
 	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, user.Email)
+		if err != nil {
+			return statement{}, err
+		}
 		env, err := sealEnvelope(ctx, r.t.kms, userAad(user.Id), userData{Email: user.Email})
 		if err != nil {
 			return statement{}, err
 		}
 		return statement{
-			sql:  `INSERT INTO "user" (id, encrypted_data, encrypted_dek, created_at) VALUES ($1, $2, $3, $4)`,
-			args: []any{user.Id[:], env.encryptedData, env.encryptedDek, user.CreatedAt},
+			sql:  `INSERT INTO "user" (id, email_mac, encrypted_data, encrypted_dek, created_at) VALUES ($1, $2, $3, $4, $5)`,
+			args: []any{user.Id[:], mac, env.encryptedData, env.encryptedDek, user.CreatedAt},
 		}, nil
 	})
 }
@@ -309,6 +377,14 @@ func (r credentialReadRepository) Get(ctx context.Context, id []byte) (*entities
 		return nil, err
 	}
 	return credential, nil
+}
+
+func (r credentialReadRepository) ListIdsByUser(ctx context.Context, userId valueobjects.UserId) ([][]byte, error) {
+	rows, err := r.c.conn.Query(ctx, `SELECT id FROM credential WHERE user_id = $1`, userId[:])
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[[]byte])
 }
 
 type credentialWriteRepository struct {

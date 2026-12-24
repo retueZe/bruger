@@ -15,6 +15,9 @@ ensure_key() {
 ensure_key "$KMS_DATA_KEY_ID" \
     "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$KMS_DATA_KEY_ID\"},{\"TagKey\":\"_custom_key_material_\",\"TagValue\":\"$DATA_KEY_MATERIAL\"}]" \
     --description "data encryption"
+ensure_key "$KMS_MAC_KEY_ID" \
+    "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$KMS_MAC_KEY_ID\"},{\"TagKey\":\"_custom_key_material_\",\"TagValue\":\"$MAC_KEY_MATERIAL\"}]" \
+    --description "email lookup" --key-spec HMAC_256 --key-usage GENERATE_VERIFY_MAC
 ensure_key "$KMS_SIGNING_KEY_ID" \
     "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$KMS_SIGNING_KEY_ID\"}]" \
     --description "token signing" --key-spec ECC_NIST_P256 --key-usage SIGN_VERIFY
