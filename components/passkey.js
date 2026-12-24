@@ -6,8 +6,9 @@
         .replace(/=+$/, '')
 
     const ceremonies = {
-        async get(data) {
+        async get(data, options) {
             const credential = await navigator.credentials.get({
+                ...options,
                 publicKey: {
                     challenge: decode(data.challenge),
                     rpId: data.rpId,
@@ -52,10 +53,15 @@
     }
 
     const errorMessages = {
-        NotAllowedError: 'The passkey request was cancelled or timed out.',
-        InvalidStateError: 'This device already has a passkey for this account. Sign in instead.',
+        get: {
+            NotAllowedError: "No passkey was used. If you don't have one on this device, create one with your email.",
+        },
+        create: {
+            NotAllowedError: 'The passkey request was cancelled or timed out.',
+            InvalidStateError: 'This device already has a passkey for this account. Sign in instead.',
+        },
     }
-    const errorMessage = error => errorMessages[error?.name] ?? 'Your passkey could not be used. Please try again.'
+    const errorMessage = (ceremony, error) => errorMessages[ceremony][error?.name] ?? 'Your passkey could not be used. Please try again.'
 
     const setField = (form, name, value) => {
         let input = form.elements.namedItem(name)
@@ -66,6 +72,36 @@
             form.append(input)
         }
         input.value = value
+    }
+
+    const submit = (form, fields) => {
+        for (const [name, value] of Object.entries(fields)) setField(form, name, value)
+        htmx.trigger(form, 'passkey')
+    }
+
+    const offerAutofill = async signal => {
+        const button = document.querySelector('button[data-passkey="get"]')
+        if (!button || button.disabled || !document.querySelector('input[autocomplete~="webauthn"]')) return
+        let fields
+        try {
+            if (!await window.PublicKeyCredential?.isConditionalMediationAvailable?.()) return
+            if (signal.aborted) return
+            fields = await ceremonies.get(button.dataset, { mediation: 'conditional', signal })
+        } catch {
+            return
+        }
+        submit(button.form, fields)
+    }
+
+    let autofill = { controller: new AbortController(), ended: Promise.resolve() }
+    const stopAutofill = () => {
+        autofill.controller.abort()
+        return autofill.ended
+    }
+    const startAutofill = () => {
+        const stopped = stopAutofill()
+        const controller = new AbortController()
+        autofill = { controller, ended: stopped.then(() => offerAutofill(controller.signal)) }
     }
 
     document.addEventListener('click', async event => {
@@ -80,15 +116,25 @@
         }
 
         button.disabled = true
+        let fields
         try {
-            const fields = await ceremonies[button.dataset.passkey](button.dataset)
-            for (const [name, value] of Object.entries(fields)) setField(form, name, value)
+            await stopAutofill()
+            fields = await ceremonies[button.dataset.passkey](button.dataset)
         } catch (e) {
-            error.textContent = errorMessage(e)
-            return
+            error.textContent = errorMessage(button.dataset.passkey, e)
         } finally {
             button.disabled = false
         }
-        htmx.trigger(form, 'passkey')
+        if (fields) submit(form, fields)
+        else startAutofill()
     })
+
+    document.addEventListener('htmx:afterRequest', startAutofill)
+
+    document.addEventListener('unknown-passkey', event => {
+        const { rpId } = event.target.querySelector('button[data-passkey]').dataset
+        window.PublicKeyCredential?.signalUnknownCredential?.({ rpId, credentialId: event.detail.credentialId }).catch(() => {})
+    })
+
+    startAutofill()
 }

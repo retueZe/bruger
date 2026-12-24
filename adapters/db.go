@@ -36,8 +36,6 @@ func (c *YsqlClient) Connect(ctx context.Context, cb func(conn ports.DbConnectio
 	})
 }
 
-// CheckEmailMac fails if the MAC key or the email normalization no longer match
-// the stored users. Lookups by email would then miss them without any error.
 func (c *YsqlClient) CheckEmailMac(ctx context.Context) error {
 	return c.pool.AcquireFunc(ctx, func(conn *pgxpool.Conn) error {
 		var (
@@ -345,16 +343,16 @@ type credentialReadRepository struct {
 
 func (r credentialReadRepository) Get(ctx context.Context, id []byte) (*entities.Credential, error) {
 	var (
-		userId, publicKey        []byte
-		method                   string
-		signCount                int64
-		backupEligible, backedUp bool
-		createdAt, lastUsedAt    time.Time
+		userId, publicKey, aaguid []byte
+		method                    string
+		signCount                 int64
+		backupEligible, backedUp  bool
+		createdAt, lastUsedAt     time.Time
 	)
 	found, err := r.c.get(ctx,
-		`SELECT user_id, method, public_key, sign_count, backup_eligible, backed_up, created_at, last_used_at FROM credential WHERE id = $1`,
+		`SELECT user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at FROM credential WHERE id = $1`,
 		[]any{id},
-		&userId, &method, &publicKey, &signCount, &backupEligible, &backedUp, &createdAt, &lastUsedAt,
+		&userId, &method, &publicKey, &aaguid, &signCount, &backupEligible, &backedUp, &createdAt, &lastUsedAt,
 	)
 	if !found || err != nil {
 		return nil, err
@@ -367,7 +365,10 @@ func (r credentialReadRepository) Get(ctx context.Context, id []byte) (*entities
 		CreatedAt:      createdAt,
 		LastUsedAt:     lastUsedAt,
 	}
-	if err := copyExact(credential.UserId[:], userId); err != nil {
+	if err := errors.Join(
+		copyExact(credential.UserId[:], userId),
+		copyExact(credential.Aaguid[:], aaguid),
+	); err != nil {
 		return nil, err
 	}
 	if credential.Method, err = parsePasskeyMethod(method); err != nil {
@@ -394,9 +395,9 @@ type credentialWriteRepository struct {
 func (r credentialWriteRepository) Create(item *entities.Credential) {
 	credential := *item
 	r.t.add(statement{
-		sql: `INSERT INTO credential (id, user_id, method, public_key, sign_count, backup_eligible, backed_up, created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		sql: `INSERT INTO credential (id, user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 		args: []any{
-			credential.Id, credential.UserId[:], string(credential.Method), credential.PublicKey,
+			credential.Id, credential.UserId[:], string(credential.Method), credential.PublicKey, credential.Aaguid[:],
 			int64(credential.SignCount), credential.BackupEligible, credential.BackedUp,
 			credential.CreatedAt, credential.LastUsedAt,
 		},

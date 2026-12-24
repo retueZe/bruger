@@ -20,6 +20,7 @@ CREATE TABLE credential (
     user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
     method TEXT NOT NULL,
     public_key BYTEA NOT NULL,
+    aaguid BYTEA NOT NULL CHECK (octet_length(aaguid) = 16),
     sign_count BIGINT NOT NULL CHECK (sign_count BETWEEN 0 AND 4294967295),
     backup_eligible BOOLEAN NOT NULL,
     backed_up BOOLEAN NOT NULL,

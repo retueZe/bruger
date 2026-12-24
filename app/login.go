@@ -221,8 +221,6 @@ func (s *LoginService) assertCredential(ctx context.Context, conn ports.DbConnec
 	return credential, nil
 }
 
-// verifySessionUser reports whether the user the session was verified for already
-// exists. An existing user must still have the email the session has verified.
 func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (bool, error) {
 	user, err := conn.User().Get(ctx, *session.UserId)
 	if err != nil {

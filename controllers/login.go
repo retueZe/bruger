@@ -59,6 +59,9 @@ func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
 			return
 		}
+		if errors.Is(err, app.ErrLoginCredentialNotFound) {
+			w.Header().Set("HX-Trigger", `{"unknown-passkey":{"credentialId":"`+base64Url.EncodeToString(loginParams.CredentialId)+`"}}`)
+		}
 		renderPasskeyError(w, r, message)
 		return
 	}

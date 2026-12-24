@@ -8,7 +8,7 @@ import (
 
 const (
 	authenticatorDataHeaderSize         = 32 + 1 + 4
-	authenticatorDataAaguidSize         = 16
+	authenticatorDataAaguidSize         = len(Aaguid{})
 	authenticatorDataMaxCredentialId    = 1023
 	authenticatorDataFlagUserPresent    = 1 << 0
 	authenticatorDataFlagUserVerified   = 1 << 2
@@ -27,6 +27,7 @@ type AuthenticatorData struct {
 	BackupEligible bool
 	BackedUp       bool
 	SignCount      uint32
+	Aaguid         Aaguid
 	CredentialId   []byte
 }
 
@@ -53,6 +54,7 @@ func ParseAuthenticatorData(raw []byte) (AuthenticatorData, error) {
 		if len(rest) < authenticatorDataAaguidSize+2 {
 			return AuthenticatorData{}, errMalformedAuthenticatorData
 		}
+		copy(data.Aaguid[:], rest)
 		n := int(binary.BigEndian.Uint16(rest[authenticatorDataAaguidSize:]))
 		rest = rest[authenticatorDataAaguidSize+2:]
 		if n == 0 || n > authenticatorDataMaxCredentialId || len(rest) <= n {

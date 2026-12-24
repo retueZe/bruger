@@ -24,8 +24,6 @@ func IsEmailValid(email string) bool {
 	return err == nil && address.Name == "" && address.Address == email
 }
 
-// NormalizeEmail decides which addresses are the same account. MACs of its
-// results are stored, so changing the rules makes existing users unfindable.
 func NormalizeEmail(email string) string {
 	email = strings.ToLower(strings.TrimSpace(email))
 	at := strings.LastIndexByte(email, '@')
@@ -39,8 +37,6 @@ func NormalizeEmail(email string) string {
 	return email[:at+1] + domain
 }
 
-// CanonicalEmail merges aliases of the same mailbox. It is for rate limiting
-// only, where merging too much is harmless.
 func CanonicalEmail(email string) string {
 	at := strings.LastIndexByte(email, '@')
 	if at < 0 {

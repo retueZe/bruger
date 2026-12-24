@@ -47,7 +47,7 @@ templ EmailForm(props EmailFormProps) {
 			<p class="email-sent" role="status">We sent a link to <strong>{ props.Email }</strong>. Open it in this browser to create your passkey.</p>
 		}
 		<label for="email">Email</label>
-		<input id="email" name="email" type="email" autocomplete="email" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required value={ props.Email }/>
+		<input id="email" name="email" type="email" autocomplete="username webauthn" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required value={ props.Email }/>
 		@components.Button("secondary", templ.Attributes{"type": "submit"}) {
 			if props.Sent {
 				Send again

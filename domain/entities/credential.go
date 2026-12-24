@@ -16,6 +16,7 @@ type Credential struct {
 	UserId         valueobjects.UserId
 	Method         valueobjects.PasskeyMethod
 	PublicKey      []byte
+	Aaguid         valueobjects.Aaguid
 	SignCount      uint32
 	BackupEligible bool
 	BackedUp       bool
@@ -29,6 +30,7 @@ func NewCredential(userId valueobjects.UserId, authData valueobjects.Authenticat
 		UserId:         userId,
 		Method:         method,
 		PublicKey:      publicKey,
+		Aaguid:         authData.Aaguid,
 		SignCount:      authData.SignCount,
 		BackupEligible: authData.BackupEligible,
 		BackedUp:       authData.BackedUp,
