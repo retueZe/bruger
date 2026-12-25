@@ -174,8 +174,7 @@ func checkResults(results pgx.BatchResults, stmts []statement) (int64, error) {
 }
 
 func transactionError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 		switch pgErr.Code {
 		case "23505", "40001", "40P01":
 			return fmt.Errorf("%w: %w", ports.ErrTransactionFailed, err)

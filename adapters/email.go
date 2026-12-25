@@ -114,8 +114,7 @@ func smtpError(stage string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var reply *textproto.Error
-	if errors.As(err, &reply) {
+	if reply, ok := errors.AsType[*textproto.Error](err); ok {
 		return fmt.Errorf("smtp %s: server replied %s", stage, replyCode(reply))
 	}
 	return fmt.Errorf("smtp %s: %w", stage, err)
