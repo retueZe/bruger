@@ -1,6 +1,11 @@
 package ports
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+var ErrInvalidCiphertext = errors.New("invalid ciphertext")
 
 type KmsClient interface {
 	GenerateDek(ctx context.Context) (dek []byte, encryptedDek []byte, err error)

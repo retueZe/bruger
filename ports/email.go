@@ -1,12 +1,15 @@
 package ports
 
 import (
+	"bruger/domain/valueobjects"
 	"context"
 	"io"
 	"net/mail"
+	"time"
 )
 
 type EmailHeader struct {
+	MessageId     *valueobjects.RandomId
 	From          mail.Address
 	To            mail.Address
 	Cc            []mail.Address
@@ -26,4 +29,13 @@ type EmailClient interface {
 }
 type EmailBuilder interface {
 	Attachment(header *EmailAttachmentHeader, cb func(ctx context.Context, w io.Writer) error)
+}
+
+type SendEmailOutboxEventData struct {
+	Header    EmailHeader
+	ExpiresAt *time.Time
+}
+
+func (d *SendEmailOutboxEventData) IsExpired(now time.Time) bool {
+	return d.ExpiresAt != nil && !now.Before(*d.ExpiresAt)
 }

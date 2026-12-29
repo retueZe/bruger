@@ -74,6 +74,20 @@ CREATE TABLE email_verification_window (
     PRIMARY KEY (hashed_recipient, window_seconds, window_start)
 );
 
+CREATE TABLE outbox_event (
+    id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
+    type TEXT NOT NULL,
+    raw_data JSON, -- not JSONB because not processed in the DB
+    encrypted_data BYTEA,
+    encrypted_dek BYTEA,
+    dead BOOLEAN NOT NULL DEFAULT false,
+    attempt_count SMALLINT NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+    fires_at TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL,
+    CHECK ((raw_data IS NULL) != (encrypted_data IS NULL)),
+    CHECK ((encrypted_data IS NULL) = (encrypted_dek IS NULL))
+);
+
 CREATE UNIQUE INDEX authorization_session_hashed_email_code_key
     ON authorization_session (hashed_email_code)
     WHERE hashed_email_code IS NOT NULL;
@@ -87,3 +101,5 @@ CREATE INDEX authorization_code_expires_at_idx ON authorization_code (expires_at
 CREATE INDEX authorization_session_expires_at_idx ON authorization_session (expires_at ASC);
 
 CREATE INDEX email_verification_window_expires_at_idx ON email_verification_window (expires_at ASC);
+
+CREATE INDEX outbox_event_dead_fires_at_idx ON outbox_event (dead, fires_at ASC);

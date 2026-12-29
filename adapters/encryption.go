@@ -12,7 +12,10 @@ import (
 
 const aes256KeySize = 32
 
-var errIncompleteEnvelope = errors.New("incomplete envelope")
+var (
+	errIncompleteEnvelope = errors.New("incomplete envelope")
+	errKmsFailed          = errors.New("kms failed")
+)
 
 type envelope struct {
 	encryptedData []byte
@@ -49,8 +52,11 @@ func openEnvelope(ctx context.Context, kms ports.KmsClient, aad []byte, env enve
 		return errIncompleteEnvelope
 	}
 	dek, err := kms.Decrypt(ctx, env.encryptedDek)
-	if err != nil {
+	if errors.Is(err, ports.ErrInvalidCiphertext) {
 		return fmt.Errorf("decrypting dek: %w", err)
+	}
+	if err != nil {
+		return fmt.Errorf("decrypting dek: %w: %w", errKmsFailed, err)
 	}
 	defer clear(dek)
 	aead, err := newAes256Gcm(dek)

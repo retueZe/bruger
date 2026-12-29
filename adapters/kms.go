@@ -5,6 +5,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -122,6 +123,9 @@ func (c *AwsKmsClient) Decrypt(ctx context.Context, encryptedDek []byte) ([]byte
 		CiphertextBlob: encryptedDek,
 		KeyId:          aws.String(c.dataKeyId),
 	})
+	if _, ok := errors.AsType[*types.InvalidCiphertextException](err); ok {
+		return nil, fmt.Errorf("%w: %w", ports.ErrInvalidCiphertext, err)
+	}
 	if err != nil {
 		return nil, err
 	}

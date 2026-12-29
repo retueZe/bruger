@@ -1,6 +1,7 @@
 package adapters
 
 import (
+	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"context"
 	"crypto/rand"
@@ -107,7 +108,8 @@ func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, c
 	if err := w.Close(); err != nil {
 		return smtpError("DATA", err)
 	}
-	return smtpError("QUIT", client.Quit())
+	client.Quit() // the message is already accepted, an error here must not cause a resend
+	return nil
 }
 
 func smtpError(stage string, err error) error {
@@ -165,7 +167,7 @@ func checkAddresses(role string, addresses ...mail.Address) error {
 }
 
 func writeMessage(ctx context.Context, w io.Writer, header *ports.EmailHeader, attachments []smtpAttachment) error {
-	messageId, err := newMessageId(header.From.Address)
+	messageId, err := newMessageId(header.MessageId, header.From.Address)
 	if err != nil {
 		return err
 	}
@@ -345,10 +347,12 @@ func joinAddresses(addresses []mail.Address) string {
 	return strings.Join(values, ", ")
 }
 
-func newMessageId(from string) (string, error) {
-	var id [16]byte
-	if _, err := rand.Read(id[:]); err != nil {
-		return "", err
+func newMessageId(id *valueobjects.RandomId, from string) (string, error) {
+	if id == nil {
+		id = &valueobjects.RandomId{}
+		if _, err := rand.Read(id[:]); err != nil {
+			return "", err
+		}
 	}
 	domain := from[strings.LastIndexByte(from, '@')+1:]
 	return "<" + hex.EncodeToString(id[:]) + "@" + domain + ">", nil

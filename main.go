@@ -19,7 +19,6 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
-	"net/smtp"
 	"net/url"
 	"os"
 	"os/signal"
@@ -36,12 +35,8 @@ import (
 )
 
 const (
-	emailRelayBacklog     = 128
-	emailRelayConcurrency = 8
-	emailSendTimeout      = 15 * time.Second
-	emailDrainTimeout     = 20 * time.Second
-	emailBudgetBurst      = 50
-	emailBudgetRefill     = 6 * time.Second
+	emailBudgetBurst  = 50
+	emailBudgetRefill = 6 * time.Second
 )
 
 func main() {
@@ -99,12 +94,6 @@ func main() {
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal("server error: ", err)
-	}
-
-	drainCtx, drainCancel := context.WithTimeout(context.Background(), emailDrainTimeout)
-	defer drainCancel()
-	if err := deps.relay.Shutdown(drainCtx); err != nil {
-		log.Print("email relay shutdown error: ", err)
 	}
 }
 
@@ -164,10 +153,6 @@ type settings struct {
 	kmsSigningKeyId       string
 	tokenSigningAlgorithm string
 	tokenKeyId            string
-	smtpAddr              string
-	smtpUsername          string
-	smtpPassword          string
-	smtpStartTls          bool
 }
 
 func loadSettings() (settings, error) {
@@ -190,9 +175,6 @@ func loadSettings() (settings, error) {
 		kmsSigningKeyId:       required("KMS_SIGNING_KEY_ID"),
 		tokenSigningAlgorithm: optional("TOKEN_SIGNING_ALGORITHM", adapters.TokenAlgorithmEs256),
 		tokenKeyId:            required("TOKEN_KEY_ID"),
-		smtpAddr:              required("SMTP_ADDR"),
-		smtpUsername:          os.Getenv("SMTP_USERNAME"),
-		smtpPassword:          os.Getenv("SMTP_PASSWORD"),
 	}
 	emailFrom := required("EMAIL_FROM")
 	if len(missing) > 0 {
@@ -222,11 +204,6 @@ func loadSettings() (settings, error) {
 		return settings{}, fmt.Errorf("EMAIL_FROM: %w", err)
 	}
 	s.emailFrom = *from
-	startTls, err := strconv.ParseBool(optional("SMTP_STARTTLS", "true"))
-	if err != nil {
-		return settings{}, fmt.Errorf("SMTP_STARTTLS: %w", err)
-	}
-	s.smtpStartTls = startTls
 	return s, nil
 }
 
@@ -296,8 +273,6 @@ func isDisplayText(s string) bool {
 
 type dependencies struct {
 	dbClient     ports.DbClient
-	emailClient  ports.EmailClient
-	relay        *utils.Relay
 	emailBudget  *utils.TokenBucket
 	random       ports.Random
 	timeProvider ports.TimeProvider
@@ -365,15 +340,8 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("signing with %s: signature does not verify with its public key", s.kmsSigningKeyId)
 	}
 
-	emailClient, err := newEmailClient(s)
-	if err != nil {
-		return nil, err
-	}
-
 	return &dependencies{
 		dbClient:     dbClient,
-		emailClient:  emailClient,
-		relay:        utils.NewRelay(emailRelayBacklog, emailRelayConcurrency),
 		emailBudget:  utils.NewTokenBucket(emailBudgetBurst, emailBudgetRefill, timeProvider.Now),
 		random:       adapters.NewCryptoRandom(),
 		timeProvider: timeProvider,
@@ -383,27 +351,11 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	}, nil
 }
 
-func newEmailClient(s settings) (*adapters.SmtpEmailClient, error) {
-	host, _, err := net.SplitHostPort(s.smtpAddr)
-	if err != nil {
-		return nil, fmt.Errorf("SMTP_ADDR: %w", err)
-	}
-	var auth smtp.Auth
-	if s.smtpUsername != "" {
-		auth = smtp.PlainAuth("", s.smtpUsername, s.smtpPassword, host)
-	}
-	var tlsConfig *tls.Config
-	if s.smtpStartTls {
-		tlsConfig = &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
-	}
-	return adapters.NewSmtpEmailClient(s.smtpAddr, auth, tlsConfig), nil
-}
-
 func newRouter(s settings, deps *dependencies) http.Handler {
 	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
-	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute)
-	emailService := app.NewEmailService(deps.dbClient, deps.emailClient, deps.relay, deps.emailBudget, emailSendTimeout, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
+	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute, s.emailFrom, s.brandName)
+	emailService := app.NewEmailService(deps.dbClient, deps.emailBudget, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
 		{Window: time.Hour, MaxCount: 3},
 		{Window: 24 * time.Hour, MaxCount: 10},
 	})

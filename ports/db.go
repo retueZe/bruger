@@ -25,6 +25,7 @@ type DbConnection interface {
 	AuthorizationSession() AuthorizationSessionReadRepository
 	EmailVerificationWindow() EmailVerificationWindowReadRepository
 	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
+	TransactOutboxEvents(ctx context.Context, limit int, shouldListDead bool, now time.Time, cb func(ctx context.Context, items []entities.OutboxEvent, tx Transaction)) (int64, error)
 }
 
 type ClientReadRepository interface {
@@ -59,6 +60,7 @@ type Transaction interface {
 	AuthorizationCode() AuthorizationCodeWriteRepository
 	AuthorizationSession() AuthorizationSessionWriteRepository
 	EmailVerificationWindow() EmailVerificationWindowWriteRepository
+	OutboxEvent() OutboxEventWriteRepository
 }
 type UserWriteRepository interface {
 	Create(item *entities.User)
@@ -89,4 +91,14 @@ type AuthorizationSessionWriteRepository interface {
 type EmailVerificationWindowWriteRepository interface {
 	IncreaseSendCount(item *entities.EmailVerificationWindow, maxCount uint32)
 	DeleteExpired(before time.Time, limit int)
+}
+type InvalidOutboxEventData struct {
+	Error error
+}
+type OutboxEventWriteRepository interface {
+	SendEmail(id valueobjects.RandomId, data *SendEmailOutboxEventData, now time.Time)
+
+	Delete(id valueobjects.RandomId)
+	NextAttempt(id valueobjects.RandomId, firesAt time.Time)
+	MarkAsDead(id valueobjects.RandomId)
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/mail"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,8 @@ import (
 )
 
 var _ ports.DbClient = (*YsqlClient)(nil)
+
+const outboxSaveTimeout = 10 * time.Second
 
 var errEmailMacMismatch = errors.New("stored email MAC does not match the configured MAC key")
 
@@ -105,17 +108,9 @@ func (c *ysqlConnection) EmailVerificationWindow() ports.EmailVerificationWindow
 func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
 	t := &ysqlTransaction{kms: c.kms}
 	cb(t)
-	if len(t.ops) == 0 {
-		return 0, nil
-	}
-
-	stmts := make([]statement, len(t.ops))
-	for i, op := range t.ops {
-		s, err := op(ctx)
-		if err != nil {
-			return 0, err
-		}
-		stmts[i] = s
+	stmts, err := t.prepare(ctx)
+	if len(stmts) == 0 || err != nil {
+		return 0, err
 	}
 
 	tx, err := c.conn.Begin(ctx)
@@ -123,23 +118,72 @@ func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transact
 		return 0, err
 	}
 	defer tx.Rollback(ctx)
+	return commit(ctx, tx, stmts)
+}
 
-	batch := &pgx.Batch{}
-	for _, s := range stmts {
-		batch.Queue(s.sql, s.args...)
-	}
-	results := tx.SendBatch(ctx, batch)
-	rowsAffected, err := checkResults(results, stmts)
-	if closeErr := results.Close(); err == nil {
-		err = closeErr
-	}
+func (c *ysqlConnection) TransactOutboxEvents(ctx context.Context, limit int, shouldListDead bool, now time.Time, cb func(ctx context.Context, items []entities.OutboxEvent, tx ports.Transaction)) (int64, error) {
+	tx, err := c.conn.Begin(ctx)
 	if err != nil {
-		return 0, transactionError(err)
+		return 0, err
 	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, transactionError(err)
+	defer tx.Rollback(ctx)
+
+	items, err := c.lockOutboxEvents(ctx, tx, limit, shouldListDead, now)
+	if len(items) == 0 || err != nil {
+		return 0, err
 	}
-	return rowsAffected, nil
+	t := &ysqlTransaction{kms: c.kms}
+	cb(ctx, items, t)
+
+	// the events are already handled, so the results must be saved even if ctx is cancelled
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), outboxSaveTimeout)
+	defer cancel()
+	stmts, err := t.prepare(saveCtx)
+	if len(stmts) == 0 || err != nil {
+		return 0, err
+	}
+	return commit(saveCtx, tx, stmts)
+}
+
+func (c *ysqlConnection) lockOutboxEvents(ctx context.Context, tx pgx.Tx, limit int, shouldListDead bool, now time.Time) ([]entities.OutboxEvent, error) {
+	rows, err := tx.Query(ctx,
+		`SELECT id, type, encrypted_data, encrypted_dek, dead, attempt_count, fires_at, created_at FROM outbox_event WHERE dead = $1 AND fires_at <= $2 ORDER BY fires_at LIMIT $3 FOR UPDATE SKIP LOCKED`,
+		shouldListDead, now, limit,
+	)
+	if err != nil {
+		return nil, transactionError(err)
+	}
+	type encryptedEvent struct {
+		entities.OutboxEvent
+		eventType string
+		env       envelope
+	}
+	encrypted, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (encryptedEvent, error) {
+		var (
+			id []byte
+			e  encryptedEvent
+		)
+		if err := row.Scan(&id, &e.eventType, &e.env.encryptedData, &e.env.encryptedDek, &e.IsDead, &e.AttemptCount, &e.FiresAt, &e.CreatedAt); err != nil {
+			return e, err
+		}
+		return e, copyExact(e.Id[:], id)
+	})
+	if err != nil {
+		return nil, transactionError(err)
+	}
+
+	items := make([]entities.OutboxEvent, len(encrypted))
+	for i, e := range encrypted {
+		items[i] = e.OutboxEvent
+		items[i].Data, err = openOutboxEventData(ctx, c.kms, e.Id, e.eventType, e.env)
+		if errors.Is(err, errKmsFailed) {
+			return nil, err
+		}
+		if err != nil {
+			items[i].Data = ports.InvalidOutboxEventData{Error: err}
+		}
+	}
+	return items, nil
 }
 
 func (c *ysqlConnection) get(ctx context.Context, sql string, args []any, dest ...any) (bool, error) {
@@ -157,6 +201,25 @@ type statement struct {
 }
 
 type operation func(ctx context.Context) (statement, error)
+
+func commit(ctx context.Context, tx pgx.Tx, stmts []statement) (int64, error) {
+	batch := &pgx.Batch{}
+	for _, s := range stmts {
+		batch.Queue(s.sql, s.args...)
+	}
+	results := tx.SendBatch(ctx, batch)
+	rowsAffected, err := checkResults(results, stmts)
+	if closeErr := results.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, transactionError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, transactionError(err)
+	}
+	return rowsAffected, nil
+}
 
 func checkResults(results pgx.BatchResults, stmts []statement) (int64, error) {
 	var rowsAffected int64
@@ -186,6 +249,18 @@ func transactionError(err error) error {
 type ysqlTransaction struct {
 	kms ports.KmsClient
 	ops []operation
+}
+
+func (t *ysqlTransaction) prepare(ctx context.Context) ([]statement, error) {
+	stmts := make([]statement, len(t.ops))
+	for i, op := range t.ops {
+		s, err := op(ctx)
+		if err != nil {
+			return nil, err
+		}
+		stmts[i] = s
+	}
+	return stmts, nil
 }
 
 func (t *ysqlTransaction) add(s statement) {
@@ -220,6 +295,10 @@ func (t *ysqlTransaction) AuthorizationSession() ports.AuthorizationSessionWrite
 
 func (t *ysqlTransaction) EmailVerificationWindow() ports.EmailVerificationWindowWriteRepository {
 	return emailVerificationWindowWriteRepository{t}
+}
+
+func (t *ysqlTransaction) OutboxEvent() ports.OutboxEventWriteRepository {
+	return outboxEventWriteRepository{t}
 }
 
 type clientReadRepository struct {
@@ -786,6 +865,111 @@ func (r emailVerificationWindowWriteRepository) DeleteExpired(before time.Time, 
 		sql:  `DELETE FROM email_verification_window WHERE expires_at < $1 AND (hashed_recipient, window_seconds, window_start) IN (SELECT hashed_recipient, window_seconds, window_start FROM email_verification_window WHERE expires_at < $1 LIMIT $2)`,
 		args: []any{before, limit},
 	})
+}
+
+const outboxEventTypeSendEmail = "send_email"
+
+type sendEmailData struct {
+	From          emailAddressData   `json:"from"`
+	To            emailAddressData   `json:"to"`
+	Cc            []emailAddressData `json:"cc,omitempty"`
+	Bcc           []emailAddressData `json:"bcc,omitempty"`
+	SubjectLine   string             `json:"subject_line"`
+	HtmlBody      string             `json:"html_body"`
+	PlainTextBody string             `json:"plain_text_body"`
+	ExpiresAt     *time.Time         `json:"expires_at,omitempty"`
+}
+
+type emailAddressData struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+func outboxEventAad(id valueobjects.RandomId) []byte {
+	return associatedData("outbox_event", "encrypted_data", id[:])
+}
+
+func openOutboxEventData(ctx context.Context, kms ports.KmsClient, id valueobjects.RandomId, eventType string, env envelope) (entities.OutboxEventData, error) {
+	switch eventType {
+	case outboxEventTypeSendEmail:
+		var data sendEmailData
+		if err := openEnvelope(ctx, kms, outboxEventAad(id), env, &data); err != nil {
+			return nil, err
+		}
+		return ports.SendEmailOutboxEventData{
+			Header: ports.EmailHeader{
+				From:          mail.Address(data.From),
+				To:            mail.Address(data.To),
+				Cc:            mapSlice(data.Cc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
+				Bcc:           mapSlice(data.Bcc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
+				SubjectLine:   data.SubjectLine,
+				HtmlBody:      data.HtmlBody,
+				PlainTextBody: data.PlainTextBody,
+			},
+			ExpiresAt: data.ExpiresAt,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unknown outbox event type %q", eventType)
+	}
+}
+
+type outboxEventWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r outboxEventWriteRepository) SendEmail(id valueobjects.RandomId, data *ports.SendEmailOutboxEventData, now time.Time) {
+	r.create(id, outboxEventTypeSendEmail, sendEmailData{
+		From:          emailAddressData(data.Header.From),
+		To:            emailAddressData(data.Header.To),
+		Cc:            mapSlice(data.Header.Cc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
+		Bcc:           mapSlice(data.Header.Bcc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
+		SubjectLine:   data.Header.SubjectLine,
+		HtmlBody:      data.Header.HtmlBody,
+		PlainTextBody: data.Header.PlainTextBody,
+		ExpiresAt:     data.ExpiresAt,
+	}, now)
+}
+
+func (r outboxEventWriteRepository) create(id valueobjects.RandomId, eventType string, data any, now time.Time) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, outboxEventAad(id), data)
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:  `INSERT INTO outbox_event (id, type, encrypted_data, encrypted_dek, fires_at, created_at) VALUES ($1, $2, $3, $4, $5, $5)`,
+			args: []any{id[:], eventType, env.encryptedData, env.encryptedDek, now},
+		}, nil
+	})
+}
+
+func (r outboxEventWriteRepository) Delete(id valueobjects.RandomId) {
+	r.t.add(statement{
+		sql:  `DELETE FROM outbox_event WHERE id = $1`,
+		args: []any{id[:]},
+	})
+}
+
+func (r outboxEventWriteRepository) NextAttempt(id valueobjects.RandomId, firesAt time.Time) {
+	r.t.add(statement{
+		sql:  `UPDATE outbox_event SET attempt_count = attempt_count + 1, fires_at = $2 WHERE id = $1`,
+		args: []any{id[:], firesAt},
+	})
+}
+
+func (r outboxEventWriteRepository) MarkAsDead(id valueobjects.RandomId) {
+	r.t.add(statement{
+		sql:  `UPDATE outbox_event SET attempt_count = attempt_count + 1, dead = true WHERE id = $1`,
+		args: []any{id[:]},
+	})
+}
+
+func mapSlice[T, U any](items []T, f func(T) U) []U {
+	mapped := make([]U, len(items))
+	for i, item := range items {
+		mapped[i] = f(item)
+	}
+	return mapped
 }
 
 func windowSeconds(length time.Duration) int64 {

@@ -10,6 +10,8 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"html"
+	"net/mail"
 	"slices"
 	"time"
 )
@@ -56,10 +58,12 @@ type LoginService struct {
 	rpIdHash     valueobjects.Sha256Hash
 	origin       string
 	codeTtl      time.Duration
+	emailFrom    mail.Address
+	brandName    string
 }
 
-func NewLoginService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, rpId string, origin string, codeTtl time.Duration) *LoginService {
-	return &LoginService{dbClient, random, timeProvider, sha256.Sum256([]byte(rpId)), origin, codeTtl}
+func NewLoginService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, rpId string, origin string, codeTtl time.Duration, emailFrom mail.Address, brandName string) *LoginService {
+	return &LoginService{dbClient, random, timeProvider, sha256.Sum256([]byte(rpId)), origin, codeTtl, emailFrom, brandName}
 }
 
 func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobjects.RandomToken, *entities.AuthorizationSession, *entities.Client, error) {
@@ -88,7 +92,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 			return ErrLoginClientNotFound
 		}
 
-		var newUser *entities.User
+		var newUser, existingUser *entities.User
 		var credential *entities.Credential
 		var authData valueobjects.AuthenticatorData
 		isRegistration := params.UserId == nil
@@ -97,11 +101,11 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 			if err != nil {
 				return err
 			}
-			userExists, err := s.verifySessionUser(ctx, conn, session)
+			existingUser, err = s.verifySessionUser(ctx, conn, session)
 			if err != nil {
 				return err
 			}
-			if !userExists {
+			if existingUser == nil {
 				newUser = &entities.User{
 					Id:        *session.UserId,
 					Email:     *session.Email,
@@ -115,6 +119,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 			}
 		}
 
+		eventId := s.random.GenerateId()
 		for range 5 {
 			code = s.random.GenerateToken()
 			hashedCode := sha256.Sum256(code[:])
@@ -137,6 +142,11 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 					CreatedAt:     now,
 					ExpiresAt:     now.Add(s.codeTtl),
 				})
+				if existingUser != nil {
+					tx.OutboxEvent().SendEmail(eventId, &ports.SendEmailOutboxEventData{
+						Header: s.newPasskeyAddedEmail(existingUser.Email, client.Name, now),
+					}, now)
+				}
 			})
 			if err == nil {
 				return nil
@@ -152,11 +162,11 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 				return ErrLoginSessionNotFound
 			}
 			if newUser != nil {
-				existingUser, err := conn.User().Get(ctx, newUser.Id)
+				currentUser, err := conn.User().Get(ctx, newUser.Id)
 				if err != nil {
 					return err
 				}
-				if existingUser != nil {
+				if currentUser != nil {
 					return ErrLoginUserAlreadyExists
 				}
 				emailOwner, err := conn.User().GetByEmail(ctx, newUser.Email)
@@ -221,18 +231,31 @@ func (s *LoginService) assertCredential(ctx context.Context, conn ports.DbConnec
 	return credential, nil
 }
 
-func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (bool, error) {
+func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (*entities.User, error) {
 	user, err := conn.User().Get(ctx, *session.UserId)
-	if err != nil {
-		return false, err
-	}
-	if user == nil {
-		return false, nil
+	if user == nil || err != nil {
+		return nil, err
 	}
 	if utils.NormalizeEmail(user.Email) != utils.NormalizeEmail(*session.Email) {
-		return false, ErrLoginEmailChanged
+		return nil, ErrLoginEmailChanged
 	}
-	return true, nil
+	return user, nil
+}
+
+func (s *LoginService) newPasskeyAddedEmail(to string, clientName string, now time.Time) ports.EmailHeader {
+	what := fmt.Sprintf("A new passkey was added to your %s account on %s, while signing in to %s. It can now be used to sign in to your account.",
+		s.brandName, now.UTC().Format("2 January 2006 at 15:04 UTC"), clientName)
+	const (
+		expected   = "If this was you, you don't need to do anything."
+		unexpected = "If it wasn't you, someone else can read your email: a passkey can only be added by opening a link sent to this address. Change your email password now."
+	)
+	return ports.EmailHeader{
+		From:          s.emailFrom,
+		To:            mail.Address{Address: to},
+		SubjectLine:   fmt.Sprintf("A passkey was added to your %s account", s.brandName),
+		PlainTextBody: what + "\n\n" + expected + "\n\n" + unexpected + "\n",
+		HtmlBody:      "<p>" + html.EscapeString(what) + "</p><p>" + html.EscapeString(expected) + "</p><p>" + html.EscapeString(unexpected) + "</p>",
+	}
 }
 
 func (s *LoginService) verifyRegistration(params LoginParams, session *entities.AuthorizationSession, now time.Time) (*entities.Credential, error) {

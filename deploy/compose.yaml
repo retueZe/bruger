@@ -80,7 +80,7 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile
       target: backend
-    stop_grace_period: 35s
+    stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "/app/bruger", "healthcheck"]
       interval: 10s
@@ -93,8 +93,6 @@ services:
         condition: service_completed_successfully
       init:
         condition: service_completed_successfully
-      mailpit:
-        condition: service_started
     environment:
       <<: [*aws, *keys]
       LISTEN_ADDR: :8000
@@ -102,13 +100,30 @@ services:
       BRAND_NAME: Bruger
       EMAIL_FROM: ${EMAIL_FROM:-Bruger <no-reply@bruger.test>}
       DATABASE_URL: *database-url
+    volumes:
+      - ./cert.pem:/app/cert.pem:ro
+      - ./key.pem:/app/key.pem:ro
+
+  outboxrelay:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: outboxrelay
+    stop_grace_period: 30s
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      init:
+        condition: service_completed_successfully
+      mailpit:
+        condition: service_started
+    environment:
+      <<: [*aws, *keys]
+      DATABASE_URL: *database-url
       SMTP_ADDR: ${SMTP_ADDR:-mailpit:1025}
       SMTP_STARTTLS: ${SMTP_STARTTLS:-false}
       SMTP_USERNAME: ${SMTP_USERNAME:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
-    volumes:
-      - ./cert.pem:/app/cert.pem:ro
-      - ./key.pem:/app/key.pem:ro
 
   cleanup:
     build:
