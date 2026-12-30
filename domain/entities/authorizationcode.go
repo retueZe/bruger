@@ -16,6 +16,7 @@ type AuthorizationCode struct {
 	HashedValue   valueobjects.Sha256Hash
 	UserId        valueobjects.UserId
 	ClientId      valueobjects.ClientId
+	CredentialId  []byte
 	CodeChallenge valueobjects.Sha256Hash
 	Nonce         string
 	UserSessionId *valueobjects.UserSessionId

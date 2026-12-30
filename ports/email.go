@@ -3,36 +3,31 @@ package ports
 import (
 	"bruger/domain/valueobjects"
 	"context"
-	"io"
 	"net/mail"
 	"time"
 )
 
-type EmailHeader struct {
-	MessageId     *valueobjects.RandomId
-	From          mail.Address
-	To            mail.Address
-	Cc            []mail.Address
-	Bcc           []mail.Address
-	SubjectLine   string
-	HtmlBody      string
-	PlainTextBody string
+type EmailMessage struct {
+	MessageId   *valueobjects.RandomId
+	From        mail.Address
+	To          mail.Address
+	Cc          []mail.Address
+	Bcc         []mail.Address
+	SubjectLine string
+	Paragraphs  []string // may contain line breaks
+	Button      *EmailButton
 }
-type EmailAttachmentHeader struct {
-	Filename    string
-	ContentType string
-	Size        int64
+type EmailButton struct {
+	Text string
+	Link string
 }
 
 type EmailClient interface {
-	Send(ctx context.Context, header *EmailHeader, cb func(builder EmailBuilder)) error
-}
-type EmailBuilder interface {
-	Attachment(header *EmailAttachmentHeader, cb func(ctx context.Context, w io.Writer) error)
+	Send(ctx context.Context, message *EmailMessage) error
 }
 
 type SendEmailOutboxEventData struct {
-	Header    EmailHeader
+	Message   EmailMessage
 	ExpiresAt *time.Time
 }
 

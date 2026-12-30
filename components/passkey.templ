@@ -3,25 +3,31 @@ package components
 type PasskeyCeremony string
 
 const (
-	PasskeyCeremonyGet    PasskeyCeremony = "get"
-	PasskeyCeremonyCreate PasskeyCeremony = "create"
+	PasskeyCeremonyGet     PasskeyCeremony = "get"
+	PasskeyCeremonyCreate  PasskeyCeremony = "create"
+	PasskeyCeremonyConfirm PasskeyCeremony = "confirm"
+	PasskeyCeremonyAdd     PasskeyCeremony = "add"
 )
 
 type PasskeyProps struct {
 	Ceremony           PasskeyCeremony
+	Action             string
 	ButtonKind         string
 	Label              string
+	AriaLabel          string
 	RpId               string
 	Challenge          string
 	UserId             string
 	UserName           string
 	Algorithms         string
+	AllowCredentials   string
 	ExcludeCredentials string
 	RpName             string
 }
 
 templ PasskeyForm(props PasskeyProps) {
-	<form class="passkey-form" hx-post="/login" hx-trigger="passkey" hx-target="find .form-error" hx-swap="innerHTML" hx-disabled-elt="find button">
+	<form class="passkey-form" method="post" action={ templ.SafeURL(props.Action) } hx-post={ props.Action } hx-trigger="passkey" hx-target="find .form-error" hx-swap="innerHTML" hx-disabled-elt="find button">
+		{ children... }
 		@Button(props.ButtonKind, passkeyButtonAttributes(props)) {
 			{ props.Label }
 		}
@@ -40,7 +46,16 @@ func passkeyButtonAttributes(props PasskeyProps) templ.Attributes {
 		"data-rp-id":     props.RpId,
 		"data-challenge": props.Challenge,
 	}
-	if props.Ceremony == PasskeyCeremonyCreate {
+	if props.AriaLabel != "" {
+		attrs["aria-label"] = props.AriaLabel
+	}
+	if props.Ceremony == PasskeyCeremonyConfirm {
+		attrs["type"] = "submit" // so that Enter in a text field works
+	}
+	if props.Ceremony == PasskeyCeremonyConfirm || props.Ceremony == PasskeyCeremonyAdd {
+		attrs["data-allow-credentials"] = props.AllowCredentials
+	}
+	if props.Ceremony == PasskeyCeremonyCreate || props.Ceremony == PasskeyCeremonyAdd {
 		attrs["data-rp-name"] = props.RpName
 		attrs["data-user-id"] = props.UserId
 		attrs["data-user-name"] = props.UserName

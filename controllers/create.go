@@ -2,13 +2,11 @@ package controllers
 
 import (
 	"bruger/app"
-	"bruger/domain/valueobjects"
 	"bruger/pages"
 	"bruger/utils"
 	"errors"
 	"log"
 	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -17,6 +15,7 @@ const (
 	expiredLinkMessage  = "This link has expired. Go back to the app and sign in again to get a new one."
 	usedUpLinkMessage   = "This link can't be used anymore. Go back to the app and sign in again to get a new one."
 	otherBrowserMessage = "Open this link in the same browser where you started signing in."
+	reservedMessage     = "This address was recently removed from an account, so it can't be used for a new one yet. If the account is yours, open the link in the email about that change to get it back."
 )
 
 type CreateController struct {
@@ -57,10 +56,6 @@ func (c *CreateController) Get(w http.ResponseWriter, r *http.Request) {
 	}
 
 	session := result.Session
-	credentialIds := make([]string, len(result.CredentialIds))
-	for i, id := range result.CredentialIds {
-		credentialIds[i] = base64Url.EncodeToString(id)
-	}
 	render(w, r, http.StatusOK, pages.Create(pages.CreateProps{
 		Brand:              c.brand,
 		Email:              *session.Email,
@@ -69,17 +64,8 @@ func (c *CreateController) Get(w http.ResponseWriter, r *http.Request) {
 		UserId:             base64Url.EncodeToString(session.UserId[:]),
 		UserExists:         result.UserExists,
 		Algorithms:         passkeyAlgorithms(),
-		ExcludeCredentials: strings.Join(credentialIds, ","),
+		ExcludeCredentials: strings.Join(encodeCredentialIds(result.CredentialIds), ","),
 	}))
-}
-
-func passkeyAlgorithms() string {
-	methods := valueobjects.PasskeyMethods()
-	algorithms := make([]string, len(methods))
-	for i, method := range methods {
-		algorithms[i] = strconv.Itoa(method.CoseAlgorithm())
-	}
-	return strings.Join(algorithms, ",")
 }
 
 func (c *CreateController) renderError(w http.ResponseWriter, r *http.Request, message string) {
@@ -96,6 +82,10 @@ func createErrorMessage(err error) (string, bool) {
 		return usedUpLinkMessage, true
 	case utils.IsAny(err, app.ErrCreateAuthorizationSessionNotFound, app.ErrCreateSessionsMismatch):
 		return otherBrowserMessage, true
+	case errors.Is(err, app.ErrCreateEmailReserved):
+		return reservedMessage, true
+	case errors.Is(err, app.ErrCreateAccountUndone):
+		return accountUndoneMessage, true
 	default:
 		return "", false
 	}

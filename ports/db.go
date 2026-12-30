@@ -24,6 +24,9 @@ type DbConnection interface {
 	AuthorizationCode() AuthorizationCodeReadRepository
 	AuthorizationSession() AuthorizationSessionReadRepository
 	EmailVerificationWindow() EmailVerificationWindowReadRepository
+	AccountSession() AccountSessionReadRepository
+	EmailChange() EmailChangeReadRepository
+	AccountUndo() AccountUndoReadRepository
 	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
 	TransactOutboxEvents(ctx context.Context, limit int, shouldListDead bool, now time.Time, cb func(ctx context.Context, items []entities.OutboxEvent, tx Transaction)) (int64, error)
 }
@@ -37,10 +40,12 @@ type UserReadRepository interface {
 }
 type CredentialReadRepository interface {
 	Get(ctx context.Context, id []byte) (*entities.Credential, error)
+	ListByUser(ctx context.Context, userId valueobjects.UserId) ([]entities.Credential, error)
 	ListIdsByUser(ctx context.Context, userId valueobjects.UserId) ([][]byte, error)
 }
 type UserSessionReadRepository interface {
 	Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error)
+	ListLatestByUser(ctx context.Context, userId valueobjects.UserId, limit int, now time.Time) ([]entities.UserSession, error)
 }
 type AuthorizationCodeReadRepository interface {
 	Get(ctx context.Context, hashedValue valueobjects.Sha256Hash) (*entities.AuthorizationCode, error)
@@ -52,6 +57,17 @@ type AuthorizationSessionReadRepository interface {
 type EmailVerificationWindowReadRepository interface {
 	Get(ctx context.Context, hashedRecipient valueobjects.Sha256Hash, length time.Duration, start time.Time) (*entities.EmailVerificationWindow, error)
 }
+type AccountSessionReadRepository interface {
+	Get(ctx context.Context, hashedId valueobjects.Sha256Hash) (*entities.AccountSession, error)
+}
+type EmailChangeReadRepository interface {
+	GetByUser(ctx context.Context, userId valueobjects.UserId) (*entities.EmailChange, error)
+	GetByHashedCode(ctx context.Context, hashedCode valueobjects.Sha256Hash) (*entities.EmailChange, error)
+}
+type AccountUndoReadRepository interface {
+	Get(ctx context.Context, hashedCode valueobjects.Sha256Hash) (*entities.AccountUndo, error)
+	IsEmailReserved(ctx context.Context, email string, exceptUserId *valueobjects.UserId, now time.Time) (bool, error)
+}
 
 type Transaction interface {
 	User() UserWriteRepository
@@ -60,14 +76,23 @@ type Transaction interface {
 	AuthorizationCode() AuthorizationCodeWriteRepository
 	AuthorizationSession() AuthorizationSessionWriteRepository
 	EmailVerificationWindow() EmailVerificationWindowWriteRepository
+	AccountSession() AccountSessionWriteRepository
+	EmailChange() EmailChangeWriteRepository
+	AccountUndo() AccountUndoWriteRepository
 	OutboxEvent() OutboxEventWriteRepository
 }
 type UserWriteRepository interface {
 	Create(item *entities.User)
+	UpdateEmail(id valueobjects.UserId, email string)
+	RecordUndo(id valueobjects.UserId, now time.Time)
+	// EnsureEmailUnchanged also fails if an undo has happened since then, even one that restored the same email.
+	EnsureEmailUnchanged(id valueobjects.UserId, email string, since time.Time)
 }
 type CredentialWriteRepository interface {
 	Create(item *entities.Credential)
 	RecordAssertion(item *entities.Credential)
+	DeleteUnlessLast(id []byte, userId valueobjects.UserId)
+	DeleteByUser(userId valueobjects.UserId)
 }
 type UserSessionWriteRepository interface {
 	Create(item *entities.UserSession)
@@ -78,6 +103,7 @@ type UserSessionWriteRepository interface {
 type AuthorizationCodeWriteRepository interface {
 	Create(item *entities.AuthorizationCode)
 	Redeem(hashedValue valueobjects.Sha256Hash, userSessionId valueobjects.UserSessionId, now time.Time)
+	Delete(hashedValue valueobjects.Sha256Hash, now time.Time)
 	DeleteExpired(before time.Time, limit int)
 }
 type AuthorizationSessionWriteRepository interface {
@@ -90,6 +116,25 @@ type AuthorizationSessionWriteRepository interface {
 }
 type EmailVerificationWindowWriteRepository interface {
 	IncreaseSendCount(item *entities.EmailVerificationWindow, maxCount uint32)
+	DeleteExpired(before time.Time, limit int)
+}
+type AccountSessionWriteRepository interface {
+	Create(item *entities.AccountSession)
+	ReplaceChallenge(hashedId valueobjects.Sha256Hash, oldChallenge valueobjects.Challenge, newChallenge valueobjects.Challenge, now time.Time)
+	Delete(hashedId valueobjects.Sha256Hash)
+	DeleteExpired(before time.Time, limit int)
+}
+type EmailChangeWriteRepository interface {
+	Save(item *entities.EmailChange)
+	Delete(hashedCode valueobjects.Sha256Hash, now time.Time)
+	DeleteByUser(userId valueobjects.UserId)
+	DeleteExpired(before time.Time, limit int)
+}
+type AccountUndoWriteRepository interface {
+	EnsureEmailNotReserved(email string, now time.Time)
+	Create(item *entities.AccountUndo)
+	Delete(hashedCode valueobjects.Sha256Hash, now time.Time)
+	DeleteNewer(userId valueobjects.UserId, than time.Time)
 	DeleteExpired(before time.Time, limit int)
 }
 type InvalidOutboxEventData struct {

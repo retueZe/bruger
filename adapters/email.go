@@ -6,7 +6,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/tls"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -24,8 +23,6 @@ import (
 	"time"
 )
 
-const base64LineLength = 76
-
 var _ ports.EmailClient = (*SmtpEmailClient)(nil)
 
 type SmtpEmailClient struct {
@@ -38,20 +35,20 @@ func NewSmtpEmailClient(addr string, auth smtp.Auth, tlsConfig *tls.Config) *Smt
 	return &SmtpEmailClient{addr, auth, tlsConfig}
 }
 
-func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, cb func(builder ports.EmailBuilder)) error {
-	if strings.ContainsAny(header.SubjectLine, "\r\n") {
+func (c *SmtpEmailClient) Send(ctx context.Context, message *ports.EmailMessage) error {
+	if strings.ContainsAny(message.SubjectLine, "\r\n") {
 		return errors.New("subject line contains a line break")
 	}
-	if err := checkAddresses("sender", header.From); err != nil {
+	if err := checkAddresses("sender", message.From); err != nil {
 		return err
 	}
-	recipients := slices.Concat([]mail.Address{header.To}, header.Cc, header.Bcc)
+	recipients := slices.Concat([]mail.Address{message.To}, message.Cc, message.Bcc)
 	if err := checkAddresses("recipient", recipients...); err != nil {
 		return err
 	}
-	builder := &smtpEmailBuilder{}
-	if cb != nil {
-		cb(builder)
+	htmlBody, err := emailHtml(ctx, message)
+	if err != nil {
+		return fmt.Errorf("rendering html: %w", err)
 	}
 
 	host, _, err := net.SplitHostPort(c.addr)
@@ -90,7 +87,7 @@ func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, c
 			return smtpError("AUTH", err)
 		}
 	}
-	if err := client.Mail(header.From.Address); err != nil {
+	if err := client.Mail(message.From.Address); err != nil {
 		return smtpError("MAIL", err)
 	}
 	for _, recipient := range recipients {
@@ -102,7 +99,7 @@ func (c *SmtpEmailClient) Send(ctx context.Context, header *ports.EmailHeader, c
 	if err != nil {
 		return smtpError("DATA", err)
 	}
-	if err := writeMessage(ctx, w, header, builder.attachments); err != nil {
+	if err := writeMessage(w, message, htmlBody); err != nil {
 		return err
 	}
 	if err := w.Close(); err != nil {
@@ -143,19 +140,6 @@ func isEnhancedStatusCode(s string) bool {
 	return true
 }
 
-type smtpAttachment struct {
-	header *ports.EmailAttachmentHeader
-	cb     func(ctx context.Context, w io.Writer) error
-}
-
-type smtpEmailBuilder struct {
-	attachments []smtpAttachment
-}
-
-func (b *smtpEmailBuilder) Attachment(header *ports.EmailAttachmentHeader, cb func(ctx context.Context, w io.Writer) error) {
-	b.attachments = append(b.attachments, smtpAttachment{header, cb})
-}
-
 func checkAddresses(role string, addresses ...mail.Address) error {
 	for _, address := range addresses {
 		parsed, err := mail.ParseAddress(address.String())
@@ -166,170 +150,64 @@ func checkAddresses(role string, addresses ...mail.Address) error {
 	return nil
 }
 
-func writeMessage(ctx context.Context, w io.Writer, header *ports.EmailHeader, attachments []smtpAttachment) error {
-	messageId, err := newMessageId(header.MessageId, header.From.Address)
+func writeMessage(w io.Writer, message *ports.EmailMessage, htmlBody string) error {
+	messageId, err := newMessageId(message.MessageId, message.From.Address)
 	if err != nil {
 		return err
 	}
 	var b strings.Builder
-	writeHeaderLine(&b, "From", header.From.String())
-	writeHeaderLine(&b, "To", header.To.String())
-	if len(header.Cc) > 0 {
-		writeHeaderLine(&b, "Cc", joinAddresses(header.Cc))
+	writeHeaderLine(&b, "From", message.From.String())
+	writeHeaderLine(&b, "To", message.To.String())
+	if len(message.Cc) > 0 {
+		writeHeaderLine(&b, "Cc", joinAddresses(message.Cc))
 	}
-	writeHeaderLine(&b, "Subject", mime.QEncoding.Encode("utf-8", header.SubjectLine))
+	writeHeaderLine(&b, "Subject", mime.QEncoding.Encode("utf-8", message.SubjectLine))
 	writeHeaderLine(&b, "Date", time.Now().Format(time.RFC1123Z))
 	writeHeaderLine(&b, "Message-ID", messageId)
 	writeHeaderLine(&b, "MIME-Version", "1.0")
 
-	bodyHeader, writeBody, err := newBody(header)
-	if err != nil {
-		return err
-	}
-	if len(attachments) == 0 {
-		for key, values := range bodyHeader {
-			for _, value := range values {
-				writeHeaderLine(&b, key, value)
-			}
-		}
-		b.WriteString("\r\n")
-		if _, err := io.WriteString(w, b.String()); err != nil {
-			return err
-		}
-		return writeBody(w)
-	}
-
-	mixed := multipart.NewWriter(w)
-	writeHeaderLine(&b, "Content-Type", mime.FormatMediaType("multipart/mixed", map[string]string{"boundary": mixed.Boundary()}))
+	alternative := multipart.NewWriter(w)
+	writeHeaderLine(&b, "Content-Type", mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": alternative.Boundary()}))
 	b.WriteString("\r\n")
 	if _, err := io.WriteString(w, b.String()); err != nil {
 		return err
 	}
-	part, err := mixed.CreatePart(bodyHeader)
-	if err != nil {
+	if err := writeBody(alternative, "text/plain", emailPlainText(message)); err != nil {
 		return err
 	}
-	if err := writeBody(part); err != nil {
+	if err := writeBody(alternative, "text/html", htmlBody); err != nil {
 		return err
 	}
-	for _, attachment := range attachments {
-		if err := writeAttachment(ctx, mixed, attachment); err != nil {
-			return err
-		}
-	}
-	return mixed.Close()
+	return alternative.Close()
 }
 
-func newBody(header *ports.EmailHeader) (textproto.MIMEHeader, func(w io.Writer) error, error) {
-	var texts []textBody
-	if header.PlainTextBody != "" || header.HtmlBody == "" {
-		texts = append(texts, textBody{"text/plain", header.PlainTextBody})
-	}
-	if header.HtmlBody != "" {
-		texts = append(texts, textBody{"text/html", header.HtmlBody})
-	}
-	if len(texts) == 1 {
-		return texts[0].header(), texts[0].write, nil
-	}
-
-	boundary, err := newBoundary()
-	if err != nil {
-		return nil, nil, err
-	}
-	bodyHeader := textproto.MIMEHeader{}
-	bodyHeader.Set("Content-Type", mime.FormatMediaType("multipart/alternative", map[string]string{"boundary": boundary}))
-	return bodyHeader, func(w io.Writer) error {
-		alternative := multipart.NewWriter(w)
-		if err := alternative.SetBoundary(boundary); err != nil {
-			return err
-		}
-		for _, text := range texts {
-			part, err := alternative.CreatePart(text.header())
-			if err != nil {
-				return err
-			}
-			if err := text.write(part); err != nil {
-				return err
-			}
-		}
-		return alternative.Close()
-	}, nil
-}
-
-type textBody struct {
-	contentType string
-	content     string
-}
-
-func (t textBody) header() textproto.MIMEHeader {
+func writeBody(w *multipart.Writer, contentType string, content string) error {
 	h := textproto.MIMEHeader{}
-	h.Set("Content-Type", mime.FormatMediaType(t.contentType, map[string]string{"charset": "utf-8"}))
+	h.Set("Content-Type", mime.FormatMediaType(contentType, map[string]string{"charset": "utf-8"}))
 	h.Set("Content-Transfer-Encoding", "quoted-printable")
-	return h
-}
-
-func (t textBody) write(w io.Writer) error {
-	qp := quotedprintable.NewWriter(w)
-	if _, err := io.WriteString(qp, t.content); err != nil {
+	part, err := w.CreatePart(h)
+	if err != nil {
+		return err
+	}
+	qp := quotedprintable.NewWriter(part)
+	if _, err := io.WriteString(qp, content); err != nil {
 		return err
 	}
 	return qp.Close()
 }
 
-func writeAttachment(ctx context.Context, mixed *multipart.Writer, attachment smtpAttachment) error {
-	h := textproto.MIMEHeader{}
-	h.Set("Content-Type", attachmentContentType(attachment.header))
-	h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": attachment.header.Filename}))
-	h.Set("Content-Transfer-Encoding", "base64")
-	part, err := mixed.CreatePart(h)
-	if err != nil {
-		return err
-	}
-	encoder := base64.NewEncoder(base64.StdEncoding, &lineWrapper{w: part})
-	if err := attachment.cb(ctx, encoder); err != nil {
-		return err
-	}
-	return encoder.Close()
+func emailHtml(ctx context.Context, message *ports.EmailMessage) (string, error) {
+	var b strings.Builder
+	err := emailLayout(message).Render(ctx, &b)
+	return b.String(), err
 }
 
-func attachmentContentType(header *ports.EmailAttachmentHeader) string {
-	mediaType, params, err := mime.ParseMediaType(header.ContentType)
-	if err != nil {
-		mediaType, params = "application/octet-stream", map[string]string{}
+func emailPlainText(message *ports.EmailMessage) string {
+	blocks := slices.Clone(message.Paragraphs)
+	if message.Button != nil {
+		blocks = append(blocks, message.Button.Text+":\n"+message.Button.Link)
 	}
-	if header.Filename != "" {
-		params["name"] = header.Filename
-	}
-	if value := mime.FormatMediaType(mediaType, params); value != "" {
-		return value
-	}
-	return "application/octet-stream"
-}
-
-type lineWrapper struct {
-	w io.Writer
-	n int
-}
-
-func (l *lineWrapper) Write(p []byte) (int, error) {
-	written := 0
-	for len(p) > 0 {
-		if l.n == base64LineLength {
-			if _, err := io.WriteString(l.w, "\r\n"); err != nil {
-				return written, err
-			}
-			l.n = 0
-		}
-		chunk := min(len(p), base64LineLength-l.n)
-		n, err := l.w.Write(p[:chunk])
-		written += n
-		l.n += n
-		if err != nil {
-			return written, err
-		}
-		p = p[chunk:]
-	}
-	return written, nil
+	return strings.Join(blocks, "\n\n") + "\n"
 }
 
 func writeHeaderLine(b *strings.Builder, key, value string) {
@@ -356,12 +234,4 @@ func newMessageId(id *valueobjects.RandomId, from string) (string, error) {
 	}
 	domain := from[strings.LastIndexByte(from, '@')+1:]
 	return "<" + hex.EncodeToString(id[:]) + "@" + domain + ">", nil
-}
-
-func newBoundary() (string, error) {
-	var boundary [24]byte
-	if _, err := rand.Read(boundary[:]); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(boundary[:]), nil
 }

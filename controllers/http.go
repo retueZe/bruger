@@ -11,6 +11,8 @@ import (
 
 const (
 	authorizationSessionCookie = "__Host-authorization_session"
+	accountSessionCookie       = "__Host-account_session"
+	accountVerifierCookie      = "__Host-account_code_verifier"
 	maxFormSize                = 64 << 10
 )
 
@@ -36,16 +38,24 @@ func parseForm(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func setSessionCookie(w http.ResponseWriter, sessionId valueobjects.AuthorizationSessionId) {
-	http.SetCookie(w, sessionCookie(base64Url.EncodeToString(sessionId[:]), 0))
+	setCookie(w, authorizationSessionCookie, base64Url.EncodeToString(sessionId[:]))
 }
 
 func clearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, sessionCookie("", -1))
+	clearCookie(w, authorizationSessionCookie)
 }
 
-func sessionCookie(value string, maxAge int) *http.Cookie {
+func setCookie(w http.ResponseWriter, name string, value string) {
+	http.SetCookie(w, hostCookie(name, value, 0))
+}
+
+func clearCookie(w http.ResponseWriter, name string) {
+	http.SetCookie(w, hostCookie(name, "", -1))
+}
+
+func hostCookie(name string, value string, maxAge int) *http.Cookie {
 	return &http.Cookie{
-		Name:     authorizationSessionCookie,
+		Name:     name,
 		Value:    value,
 		Path:     "/",
 		MaxAge:   maxAge,

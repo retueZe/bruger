@@ -131,10 +131,10 @@ func (s *OutboxService) sendEmail(item *entities.OutboxEvent, data ports.SendEma
 	if data.IsExpired(s.timeProvider.Now()) {
 		return &handlerResult{Error: errOutboxEmailExpired, Id: item.Id}
 	}
-	data.Header.MessageId = &item.Id
+	data.Message.MessageId = &item.Id
 	ctx, stop := context.WithTimeout(context.Background(), emailTimeout)
 	defer stop()
-	result := newResult(item, sendEmailBackoffs, s.emailClient.Send(ctx, &data.Header, nil))
+	result := newResult(item, sendEmailBackoffs, s.emailClient.Send(ctx, &data.Message))
 	if result.Backoff != nil && data.IsExpired(s.timeProvider.Now().Add(*result.Backoff)) {
 		return &handlerResult{Error: result.Error, Id: item.Id}
 	}

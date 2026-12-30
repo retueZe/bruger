@@ -1,0 +1,170 @@
+package pages
+
+import (
+	"bruger/components"
+	"bruger/layouts"
+	"bruger/utils"
+	"strconv"
+)
+
+type AccountProps struct {
+	Brand            string
+	Email            string
+	NewEmail         string
+	RpId             string
+	Challenge        string
+	UserId           string
+	Algorithms       string
+	CredentialIds    string
+	AcceptedPasskeys string
+	Passkeys         []AccountPasskeyProps
+	SignIns          []AccountSignInProps
+}
+
+type AccountPasskeyProps struct {
+	Id              string
+	Name            string
+	AddedAt         string
+	LastUsedAt      string
+	RestrictedUntil string
+	IsCurrent       bool
+}
+
+type AccountSignInProps struct {
+	ClientName string
+	At         string
+	Passkey    string
+}
+
+type AccountMessageProps struct {
+	Brand       string
+	Title       string
+	Message     string
+	IsError     bool
+	SignInLabel string
+	CanSignOut  bool
+}
+
+templ Account(props AccountProps) {
+	@layouts.DefaultLayout(props.Brand, "Your account", "account") {
+		<div hidden data-accepted-passkeys={ props.AcceptedPasskeys }></div>
+		<h1>Your account</h1>
+		<section>
+			<h2>Email</h2>
+			<p class="account-email">{ props.Email }</p>
+			if props.NewEmail != "" {
+				<p class="notice" role="status">We sent a link to <strong>{ props.NewEmail }</strong>. Open it in this browser to confirm the change.</p>
+			}
+			@components.PasskeyForm(confirmProps(props, "/account/email", "Change email", "")) {
+				<label for="email">New email</label>
+				<input id="email" name="email" type="email" autocomplete="email" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required/>
+			}
+		</section>
+		<section>
+			<h2>Passkeys</h2>
+			<ul class="account-list">
+				for _, passkey := range props.Passkeys {
+					<li>
+						<strong>{ passkey.Name }</strong>
+						if passkey.IsCurrent {
+							<span class="tag">Used to sign in here</span>
+						}
+						<p class="muted">Added { passkey.AddedAt }, last used { passkey.LastUsedAt }</p>
+						if passkey.RestrictedUntil != "" {
+							<p class="muted">New until { passkey.RestrictedUntil }. Until then, it can't remove other passkeys or change the email.</p>
+						}
+						if len(props.Passkeys) > 1 {
+							@components.PasskeyForm(confirmProps(props, "/account/passkeys/remove", "Remove", "Remove "+passkey.Name+" added "+passkey.AddedAt)) {
+								<input type="hidden" name="passkey" value={ passkey.Id }/>
+							}
+						}
+					</li>
+				}
+			</ul>
+			if len(props.Passkeys) > 1 {
+				<p class="muted">Removing a passkey doesn't sign you out of apps. An app may keep you signed in until its own session ends.</p>
+			} else {
+				<p class="muted">You can't remove your only passkey. Add another one first.</p>
+			}
+			@components.PasskeyForm(components.PasskeyProps{
+				Ceremony:           components.PasskeyCeremonyAdd,
+				Action:             "/account/passkeys",
+				ButtonKind:         "secondary",
+				Label:              "Add a passkey",
+				RpId:               props.RpId,
+				Challenge:          props.Challenge,
+				UserId:             props.UserId,
+				UserName:           props.Email,
+				Algorithms:         props.Algorithms,
+				AllowCredentials:   props.CredentialIds,
+				ExcludeCredentials: props.CredentialIds,
+				RpName:             props.Brand,
+			})
+			<p class="muted form-hint">You'll confirm with a passkey you already have, then create the new one.</p>
+		</section>
+		<section>
+			<h2>Apps</h2>
+			if len(props.SignIns) == 0 {
+				<p class="muted">You haven't signed in to any apps recently.</p>
+			} else {
+				<p class="muted">Your latest sign-ins to apps, and the passkeys you used.</p>
+				<ul class="account-list">
+					for _, signIn := range props.SignIns {
+						<li>
+							<strong>{ signIn.ClientName }</strong>
+							<p class="muted">{ signIn.At } with { signIn.Passkey }</p>
+						</li>
+					}
+				</ul>
+			}
+		</section>
+		@signOutForm()
+	}
+}
+
+templ AccountMessage(props AccountMessageProps) {
+	@layouts.DefaultLayout(props.Brand, props.Title, "account") {
+		<h1>{ props.Title }</h1>
+		if props.IsError {
+			<p class="form-error account-message" role="alert">{ props.Message }</p>
+		} else {
+			<p class="account-message">{ props.Message }</p>
+		}
+		if props.SignInLabel != "" {
+			<a class="button button-primary" href="/account">{ props.SignInLabel }</a>
+		}
+		if props.CanSignOut {
+			@signOutForm()
+		}
+	}
+}
+
+templ Undo(brand string, code string) {
+	@layouts.DefaultLayout(brand, "Undo changes", "account") {
+		<h1>Undoing the changes…</h1>
+		<form method="post" action="/account/undo" data-submit-on-load>
+			<input type="hidden" name="code" value={ code }/>
+		</form>
+	}
+}
+
+templ signOutForm() {
+	<form method="post" action="/account/sign-out">
+		@components.Button("secondary", templ.Attributes{"type": "submit"}) {
+			Sign out of this page
+		}
+	</form>
+}
+
+func confirmProps(props AccountProps, action string, label string, ariaLabel string) components.PasskeyProps {
+	return components.PasskeyProps{
+		Ceremony:         components.PasskeyCeremonyConfirm,
+		Action:           action,
+		ButtonKind:       "secondary",
+		Label:            label,
+		AriaLabel:        ariaLabel,
+		RpId:             props.RpId,
+		Challenge:        props.Challenge,
+		AllowCredentials: props.CredentialIds,
+	}
+}

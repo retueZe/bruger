@@ -17,6 +17,8 @@ var (
 	ErrCreateEmailCodeActivationAttemptCountLimitExceeded = errors.New("create service: email code activation attempt count limit exceeded")
 	ErrCreateAuthorizationSessionNotFound                 = errors.New("create service: authorization session not found")
 	ErrCreateSessionsMismatch                             = errors.New("create service: sessions mismatch")
+	ErrCreateEmailReserved                                = errors.New("create service: email is reserved for undoing a change")
+	ErrCreateAccountUndone                                = errors.New("create service: account changes undone since the session started")
 )
 
 type CreateResult struct {
@@ -46,6 +48,9 @@ func (s *CreateService) Create(ctx context.Context, sessionId valueobjects.Autho
 		user, err := conn.User().Get(ctx, *session.UserId)
 		if err != nil {
 			return err
+		}
+		if user != nil && user.IsUndoneSince(session.CreatedAt) {
+			return ErrCreateAccountUndone
 		}
 		result = CreateResult{Session: session, UserExists: user != nil}
 		if user != nil {
@@ -98,6 +103,14 @@ func (s *CreateService) activate(ctx context.Context, conn ports.DbConnection, s
 		userId := valueobjects.UserId(s.random.GenerateId())
 		if user != nil {
 			userId = user.Id
+		} else {
+			reserved, err := conn.AccountUndo().IsEmailReserved(ctx, *emailSession.Email, nil, now)
+			if err != nil {
+				return err
+			}
+			if reserved {
+				return ErrCreateEmailReserved
+			}
 		}
 		emailSession.UserId = &userId
 		emailSession.AuthenticatorChallenge = s.random.GenerateChallenge()

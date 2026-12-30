@@ -12,3 +12,16 @@ ON CONFLICT (id) DO UPDATE SET
     audience = EXCLUDED.audience,
     hashed_secrets = EXCLUDED.hashed_secrets,
     redirect_uri = EXCLUDED.redirect_uri;
+
+INSERT INTO client (id, name, redirect_uri, created_at)
+VALUES (
+    convert_to('account-page', 'UTF8'),
+    'your account',
+    'https://bruger.test:8000/account/callback',
+    now()
+)
+ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    audience = EXCLUDED.audience,
+    hashed_secrets = EXCLUDED.hashed_secrets,
+    redirect_uri = EXCLUDED.redirect_uri;

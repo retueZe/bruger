@@ -105,6 +105,18 @@ func (c *ysqlConnection) EmailVerificationWindow() ports.EmailVerificationWindow
 	return emailVerificationWindowReadRepository{c}
 }
 
+func (c *ysqlConnection) AccountSession() ports.AccountSessionReadRepository {
+	return accountSessionReadRepository{c}
+}
+
+func (c *ysqlConnection) EmailChange() ports.EmailChangeReadRepository {
+	return emailChangeReadRepository{c}
+}
+
+func (c *ysqlConnection) AccountUndo() ports.AccountUndoReadRepository {
+	return accountUndoReadRepository{c}
+}
+
 func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
 	t := &ysqlTransaction{kms: c.kms}
 	cb(t)
@@ -297,6 +309,18 @@ func (t *ysqlTransaction) EmailVerificationWindow() ports.EmailVerificationWindo
 	return emailVerificationWindowWriteRepository{t}
 }
 
+func (t *ysqlTransaction) AccountSession() ports.AccountSessionWriteRepository {
+	return accountSessionWriteRepository{t}
+}
+
+func (t *ysqlTransaction) EmailChange() ports.EmailChangeWriteRepository {
+	return emailChangeWriteRepository{t}
+}
+
+func (t *ysqlTransaction) AccountUndo() ports.AccountUndoWriteRepository {
+	return accountUndoWriteRepository{t}
+}
+
 func (t *ysqlTransaction) OutboxEvent() ports.OutboxEventWriteRepository {
 	return outboxEventWriteRepository{t}
 }
@@ -352,7 +376,7 @@ func userEmailMac(ctx context.Context, kms ports.KmsClient, email string) ([]byt
 	return mac, nil
 }
 
-const selectUser = `SELECT id, encrypted_data, encrypted_dek, created_at FROM "user"`
+const selectUser = `SELECT id, encrypted_data, encrypted_dek, created_at, undone_at FROM "user"`
 
 type userReadRepository struct {
 	c *ysqlConnection
@@ -378,7 +402,7 @@ func (r userReadRepository) get(ctx context.Context, sql string, key []byte) (*e
 		user entities.User
 	)
 	found, err := r.c.get(ctx, sql, []any{key},
-		&id, &env.encryptedData, &env.encryptedDek, &user.CreatedAt,
+		&id, &env.encryptedData, &env.encryptedDek, &user.CreatedAt, &user.UndoneAt,
 	)
 	if !found || err != nil {
 		return nil, err
@@ -415,47 +439,98 @@ func (r userWriteRepository) Create(item *entities.User) {
 	})
 }
 
+func (r userWriteRepository) UpdateEmail(id valueobjects.UserId, email string) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, email)
+		if err != nil {
+			return statement{}, err
+		}
+		env, err := sealEnvelope(ctx, r.t.kms, userAad(id), userData{Email: email})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:        `UPDATE "user" SET email_mac = $2, encrypted_data = $3, encrypted_dek = $4 WHERE id = $1`,
+			args:       []any{id[:], mac, env.encryptedData, env.encryptedDek},
+			mustAffect: true,
+		}, nil
+	})
+}
+
+func (r userWriteRepository) RecordUndo(id valueobjects.UserId, now time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE "user" SET undone_at = $2 WHERE id = $1`,
+		args:       []any{id[:], now},
+		mustAffect: true,
+	})
+}
+
+func (r userWriteRepository) EnsureEmailUnchanged(id valueobjects.UserId, email string, since time.Time) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, email)
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			// locked, so that the email can't change before this transaction commits
+			sql:        `SELECT 1 FROM "user" WHERE id = $1 AND email_mac = $2 AND (undone_at IS NULL OR undone_at < $3) FOR SHARE`,
+			args:       []any{id[:], mac, since},
+			mustAffect: true,
+		}, nil
+	})
+}
+
+const selectCredential = `SELECT id, user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at, restricted_until FROM credential`
+
 type credentialReadRepository struct {
 	c *ysqlConnection
 }
 
 func (r credentialReadRepository) Get(ctx context.Context, id []byte) (*entities.Credential, error) {
-	var (
-		userId, publicKey, aaguid []byte
-		method                    string
-		signCount                 int64
-		backupEligible, backedUp  bool
-		createdAt, lastUsedAt     time.Time
-	)
-	found, err := r.c.get(ctx,
-		`SELECT user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at FROM credential WHERE id = $1`,
-		[]any{id},
-		&userId, &method, &publicKey, &aaguid, &signCount, &backupEligible, &backedUp, &createdAt, &lastUsedAt,
-	)
-	if !found || err != nil {
+	credentials, err := r.list(ctx, selectCredential+` WHERE id = $1`, id)
+	if len(credentials) == 0 || err != nil {
 		return nil, err
 	}
-	credential := &entities.Credential{
-		Id:             id,
-		PublicKey:      publicKey,
-		BackupEligible: backupEligible,
-		BackedUp:       backedUp,
-		CreatedAt:      createdAt,
-		LastUsedAt:     lastUsedAt,
-	}
-	if err := errors.Join(
-		copyExact(credential.UserId[:], userId),
-		copyExact(credential.Aaguid[:], aaguid),
-	); err != nil {
+	return &credentials[0], nil
+}
+
+func (r credentialReadRepository) ListByUser(ctx context.Context, userId valueobjects.UserId) ([]entities.Credential, error) {
+	return r.list(ctx, selectCredential+` WHERE user_id = $1 ORDER BY created_at, id`, userId[:])
+}
+
+func (r credentialReadRepository) list(ctx context.Context, sql string, key []byte) ([]entities.Credential, error) {
+	rows, err := r.c.conn.Query(ctx, sql, key)
+	if err != nil {
 		return nil, err
 	}
-	if credential.Method, err = parsePasskeyMethod(method); err != nil {
-		return nil, err
-	}
-	if credential.SignCount, err = toUint32(signCount); err != nil {
-		return nil, err
-	}
-	return credential, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (entities.Credential, error) {
+		var (
+			userId, aaguid []byte
+			method         string
+			signCount      int64
+			credential     entities.Credential
+		)
+		if err := row.Scan(
+			&credential.Id, &userId, &method, &credential.PublicKey, &aaguid, &signCount,
+			&credential.BackupEligible, &credential.BackedUp, &credential.CreatedAt, &credential.LastUsedAt, &credential.RestrictedUntil,
+		); err != nil {
+			return entities.Credential{}, err
+		}
+		if err := errors.Join(
+			copyExact(credential.UserId[:], userId),
+			copyExact(credential.Aaguid[:], aaguid),
+		); err != nil {
+			return entities.Credential{}, err
+		}
+		var err error
+		if credential.Method, err = parsePasskeyMethod(method); err != nil {
+			return entities.Credential{}, err
+		}
+		if credential.SignCount, err = toUint32(signCount); err != nil {
+			return entities.Credential{}, err
+		}
+		return credential, nil
+	})
 }
 
 func (r credentialReadRepository) ListIdsByUser(ctx context.Context, userId valueobjects.UserId) ([][]byte, error) {
@@ -473,11 +548,11 @@ type credentialWriteRepository struct {
 func (r credentialWriteRepository) Create(item *entities.Credential) {
 	credential := *item
 	r.t.add(statement{
-		sql: `INSERT INTO credential (id, user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+		sql: `INSERT INTO credential (id, user_id, method, public_key, aaguid, sign_count, backup_eligible, backed_up, created_at, last_used_at, restricted_until) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		args: []any{
 			credential.Id, credential.UserId[:], string(credential.Method), credential.PublicKey, credential.Aaguid[:],
 			int64(credential.SignCount), credential.BackupEligible, credential.BackedUp,
-			credential.CreatedAt, credential.LastUsedAt,
+			credential.CreatedAt, credential.LastUsedAt, credential.RestrictedUntil,
 		},
 	})
 }
@@ -491,32 +566,64 @@ func (r credentialWriteRepository) RecordAssertion(item *entities.Credential) {
 	})
 }
 
+func (r credentialWriteRepository) DeleteUnlessLast(id []byte, userId valueobjects.UserId) {
+	r.t.add(statement{
+		// locked, so that two removals at once can't each count the passkey the other one removes
+		sql: `WITH locked AS (SELECT id FROM credential WHERE user_id = $2 FOR UPDATE)
+			DELETE FROM credential WHERE id = $1 AND user_id = $2 AND (SELECT count(*) FROM locked) > 1`,
+		args:       []any{id, userId[:]},
+		mustAffect: true,
+	})
+}
+
+func (r credentialWriteRepository) DeleteByUser(userId valueobjects.UserId) {
+	r.t.add(statement{
+		sql:  `DELETE FROM credential WHERE user_id = $1`,
+		args: []any{userId[:]},
+	})
+}
+
+const selectUserSession = `SELECT id, user_id, client_id, credential_id, hashed_refresh_token, authenticated_at, created_at, expires_at FROM user_session`
+
 type userSessionReadRepository struct {
 	c *ysqlConnection
 }
 
 func (r userSessionReadRepository) Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error) {
-	var (
-		id, userId, clientId                  []byte
-		authenticatedAt, createdAt, expiresAt time.Time
-	)
-	found, err := r.c.get(ctx,
-		`SELECT id, user_id, client_id, authenticated_at, created_at, expires_at FROM user_session WHERE hashed_refresh_token = $1`,
-		[]any{hashedRefreshToken[:]},
-		&id, &userId, &clientId, &authenticatedAt, &createdAt, &expiresAt,
-	)
-	if !found || err != nil {
+	sessions, err := r.list(ctx, selectUserSession+` WHERE hashed_refresh_token = $1`, hashedRefreshToken[:])
+	if len(sessions) == 0 || err != nil {
 		return nil, err
 	}
-	session := &entities.UserSession{HashedRefreshToken: hashedRefreshToken, AuthenticatedAt: authenticatedAt, CreatedAt: createdAt, ExpiresAt: expiresAt}
-	if err := errors.Join(
-		copyExact(session.Id[:], id),
-		copyExact(session.UserId[:], userId),
-		copyExact(session.ClientId[:], clientId),
-	); err != nil {
+	return &sessions[0], nil
+}
+
+func (r userSessionReadRepository) ListLatestByUser(ctx context.Context, userId valueobjects.UserId, limit int, now time.Time) ([]entities.UserSession, error) {
+	return r.list(ctx, selectUserSession+` WHERE user_id = $1 AND expires_at >= $2 ORDER BY authenticated_at DESC, id LIMIT $3`, userId[:], now, limit)
+}
+
+func (r userSessionReadRepository) list(ctx context.Context, sql string, args ...any) ([]entities.UserSession, error) {
+	rows, err := r.c.conn.Query(ctx, sql, args...)
+	if err != nil {
 		return nil, err
 	}
-	return session, nil
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (entities.UserSession, error) {
+		var (
+			id, userId, clientId, hashedRefreshToken []byte
+			session                                  entities.UserSession
+		)
+		if err := row.Scan(
+			&id, &userId, &clientId, &session.CredentialId, &hashedRefreshToken,
+			&session.AuthenticatedAt, &session.CreatedAt, &session.ExpiresAt,
+		); err != nil {
+			return entities.UserSession{}, err
+		}
+		return session, errors.Join(
+			copyExact(session.Id[:], id),
+			copyExact(session.UserId[:], userId),
+			copyExact(session.ClientId[:], clientId),
+			copyExact(session.HashedRefreshToken[:], hashedRefreshToken),
+		)
+	})
 }
 
 type userSessionWriteRepository struct {
@@ -526,9 +633,9 @@ type userSessionWriteRepository struct {
 func (r userSessionWriteRepository) Create(item *entities.UserSession) {
 	session := *item
 	r.t.add(statement{
-		sql: `INSERT INTO user_session (id, user_id, client_id, hashed_refresh_token, authenticated_at, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+		sql: `INSERT INTO user_session (id, user_id, client_id, credential_id, hashed_refresh_token, authenticated_at, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
 		args: []any{
-			session.Id[:], session.UserId[:], session.ClientId[:], session.HashedRefreshToken[:],
+			session.Id[:], session.UserId[:], session.ClientId[:], session.CredentialId, session.HashedRefreshToken[:],
 			session.AuthenticatedAt, session.CreatedAt, session.ExpiresAt,
 		},
 	})
@@ -571,19 +678,19 @@ type authorizationCodeReadRepository struct {
 
 func (r authorizationCodeReadRepository) Get(ctx context.Context, hashedValue valueobjects.Sha256Hash) (*entities.AuthorizationCode, error) {
 	var (
-		userId, clientId, userSessionId []byte
-		createdAt, expiresAt            time.Time
-		env                             envelope
+		userId, clientId, credentialId, userSessionId []byte
+		createdAt, expiresAt                          time.Time
+		env                                           envelope
 	)
 	found, err := r.c.get(ctx,
-		`SELECT user_id, client_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek FROM authorization_code WHERE hashed_value = $1`,
+		`SELECT user_id, client_id, credential_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek FROM authorization_code WHERE hashed_value = $1`,
 		[]any{hashedValue[:]},
-		&userId, &clientId, &userSessionId, &createdAt, &expiresAt, &env.encryptedData, &env.encryptedDek,
+		&userId, &clientId, &credentialId, &userSessionId, &createdAt, &expiresAt, &env.encryptedData, &env.encryptedDek,
 	)
 	if !found || err != nil {
 		return nil, err
 	}
-	code := &entities.AuthorizationCode{HashedValue: hashedValue, CreatedAt: createdAt, ExpiresAt: expiresAt}
+	code := &entities.AuthorizationCode{HashedValue: hashedValue, CredentialId: credentialId, CreatedAt: createdAt, ExpiresAt: expiresAt}
 	if err := errors.Join(
 		copyExact(code.UserId[:], userId),
 		copyExact(code.ClientId[:], clientId),
@@ -620,9 +727,9 @@ func (r authorizationCodeWriteRepository) Create(item *entities.AuthorizationCod
 			return statement{}, err
 		}
 		return statement{
-			sql: `INSERT INTO authorization_code (hashed_value, user_id, client_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			sql: `INSERT INTO authorization_code (hashed_value, user_id, client_id, credential_id, user_session_id, created_at, expires_at, encrypted_data, encrypted_dek) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
 			args: []any{
-				code.HashedValue[:], code.UserId[:], code.ClientId[:], userSessionId,
+				code.HashedValue[:], code.UserId[:], code.ClientId[:], code.CredentialId, userSessionId,
 				code.CreatedAt, code.ExpiresAt, env.encryptedData, env.encryptedDek,
 			},
 		}, nil
@@ -633,6 +740,14 @@ func (r authorizationCodeWriteRepository) Redeem(hashedValue valueobjects.Sha256
 	r.t.add(statement{
 		sql:        `UPDATE authorization_code SET user_session_id = $2 WHERE hashed_value = $1 AND user_session_id IS NULL AND expires_at >= $3`,
 		args:       []any{hashedValue[:], userSessionId[:], now},
+		mustAffect: true,
+	})
+}
+
+func (r authorizationCodeWriteRepository) Delete(hashedValue valueobjects.Sha256Hash, now time.Time) {
+	r.t.add(statement{
+		sql:        `DELETE FROM authorization_code WHERE hashed_value = $1 AND user_session_id IS NULL AND expires_at >= $2`,
+		args:       []any{hashedValue[:], now},
 		mustAffect: true,
 	})
 }
@@ -867,22 +982,289 @@ func (r emailVerificationWindowWriteRepository) DeleteExpired(before time.Time, 
 	})
 }
 
+type accountSessionReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r accountSessionReadRepository) Get(ctx context.Context, hashedId valueobjects.Sha256Hash) (*entities.AccountSession, error) {
+	var userId, authenticatorChallenge []byte
+	session := &entities.AccountSession{HashedId: hashedId}
+	found, err := r.c.get(ctx,
+		`SELECT user_id, credential_id, authenticator_challenge, created_at, expires_at FROM account_session WHERE hashed_id = $1`,
+		[]any{hashedId[:]},
+		&userId, &session.CredentialId, &authenticatorChallenge, &session.CreatedAt, &session.ExpiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	if err := errors.Join(
+		copyExact(session.UserId[:], userId),
+		copyExact(session.AuthenticatorChallenge[:], authenticatorChallenge),
+	); err != nil {
+		return nil, err
+	}
+	return session, nil
+}
+
+type accountSessionWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r accountSessionWriteRepository) Create(item *entities.AccountSession) {
+	session := *item
+	r.t.add(statement{
+		sql: `INSERT INTO account_session (hashed_id, user_id, credential_id, authenticator_challenge, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		args: []any{
+			session.HashedId[:], session.UserId[:], session.CredentialId, session.AuthenticatorChallenge[:],
+			session.CreatedAt, session.ExpiresAt,
+		},
+	})
+}
+
+func (r accountSessionWriteRepository) ReplaceChallenge(hashedId valueobjects.Sha256Hash, oldChallenge valueobjects.Challenge, newChallenge valueobjects.Challenge, now time.Time) {
+	r.t.add(statement{
+		sql:        `UPDATE account_session SET authenticator_challenge = $3 WHERE hashed_id = $1 AND authenticator_challenge = $2 AND expires_at >= $4`,
+		args:       []any{hashedId[:], oldChallenge[:], newChallenge[:], now},
+		mustAffect: true,
+	})
+}
+
+func (r accountSessionWriteRepository) Delete(hashedId valueobjects.Sha256Hash) {
+	r.t.add(statement{
+		sql:  `DELETE FROM account_session WHERE hashed_id = $1`,
+		args: []any{hashedId[:]},
+	})
+}
+
+func (r accountSessionWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM account_session WHERE expires_at < $1 AND hashed_id IN (SELECT hashed_id FROM account_session WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
+	})
+}
+
+type emailChangeData struct {
+	NewEmail string `json:"new_email"`
+}
+
+func emailChangeAad(userId valueobjects.UserId) []byte {
+	return associatedData("email_change", "encrypted_data", userId[:])
+}
+
+const selectEmailChange = `SELECT user_id, hashed_code, encrypted_data, encrypted_dek, created_at, expires_at FROM email_change`
+
+type emailChangeReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r emailChangeReadRepository) GetByUser(ctx context.Context, userId valueobjects.UserId) (*entities.EmailChange, error) {
+	return r.get(ctx, selectEmailChange+` WHERE user_id = $1`, userId[:])
+}
+
+func (r emailChangeReadRepository) GetByHashedCode(ctx context.Context, hashedCode valueobjects.Sha256Hash) (*entities.EmailChange, error) {
+	return r.get(ctx, selectEmailChange+` WHERE hashed_code = $1`, hashedCode[:])
+}
+
+func (r emailChangeReadRepository) get(ctx context.Context, sql string, key []byte) (*entities.EmailChange, error) {
+	var (
+		userId, hashedCode []byte
+		env                envelope
+		data               emailChangeData
+		change             entities.EmailChange
+	)
+	found, err := r.c.get(ctx, sql, []any{key},
+		&userId, &hashedCode, &env.encryptedData, &env.encryptedDek, &change.CreatedAt, &change.ExpiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	if err := errors.Join(
+		copyExact(change.UserId[:], userId),
+		copyExact(change.HashedCode[:], hashedCode),
+	); err != nil {
+		return nil, err
+	}
+	if err := openEnvelope(ctx, r.c.kms, emailChangeAad(change.UserId), env, &data); err != nil {
+		return nil, err
+	}
+	change.NewEmail = data.NewEmail
+	return &change, nil
+}
+
+type emailChangeWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r emailChangeWriteRepository) Save(item *entities.EmailChange) {
+	change := *item
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, emailChangeAad(change.UserId), emailChangeData{NewEmail: change.NewEmail})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql: `INSERT INTO email_change (user_id, hashed_code, encrypted_data, encrypted_dek, created_at, expires_at) VALUES ($1, $2, $3, $4, $5, $6)
+				ON CONFLICT (user_id) DO UPDATE SET hashed_code = EXCLUDED.hashed_code, encrypted_data = EXCLUDED.encrypted_data,
+				encrypted_dek = EXCLUDED.encrypted_dek, created_at = EXCLUDED.created_at, expires_at = EXCLUDED.expires_at`,
+			args: []any{change.UserId[:], change.HashedCode[:], env.encryptedData, env.encryptedDek, change.CreatedAt, change.ExpiresAt},
+		}, nil
+	})
+}
+
+func (r emailChangeWriteRepository) Delete(hashedCode valueobjects.Sha256Hash, now time.Time) {
+	r.t.add(statement{
+		sql:        `DELETE FROM email_change WHERE hashed_code = $1 AND expires_at >= $2`,
+		args:       []any{hashedCode[:], now},
+		mustAffect: true,
+	})
+}
+
+func (r emailChangeWriteRepository) DeleteByUser(userId valueobjects.UserId) {
+	r.t.add(statement{
+		sql:  `DELETE FROM email_change WHERE user_id = $1`,
+		args: []any{userId[:]},
+	})
+}
+
+func (r emailChangeWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM email_change WHERE expires_at < $1 AND user_id IN (SELECT user_id FROM email_change WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
+	})
+}
+
+type accountUndoData struct {
+	Email string `json:"email"`
+}
+
+func accountUndoAad(hashedCode valueobjects.Sha256Hash) []byte {
+	return associatedData("account_undo", "encrypted_data", hashedCode[:])
+}
+
+type accountUndoReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r accountUndoReadRepository) Get(ctx context.Context, hashedCode valueobjects.Sha256Hash) (*entities.AccountUndo, error) {
+	var (
+		userId []byte
+		env    envelope
+		data   accountUndoData
+	)
+	undo := &entities.AccountUndo{HashedCode: hashedCode}
+	found, err := r.c.get(ctx,
+		`SELECT user_id, encrypted_data, encrypted_dek, created_at, expires_at FROM account_undo WHERE hashed_code = $1`,
+		[]any{hashedCode[:]},
+		&userId, &env.encryptedData, &env.encryptedDek, &undo.CreatedAt, &undo.ExpiresAt,
+	)
+	if !found || err != nil {
+		return nil, err
+	}
+	if err := copyExact(undo.UserId[:], userId); err != nil {
+		return nil, err
+	}
+	if err := openEnvelope(ctx, r.c.kms, accountUndoAad(hashedCode), env, &data); err != nil {
+		return nil, err
+	}
+	undo.Email = data.Email
+	return undo, nil
+}
+
+func (r accountUndoReadRepository) IsEmailReserved(ctx context.Context, email string, exceptUserId *valueobjects.UserId, now time.Time) (bool, error) {
+	mac, err := userEmailMac(ctx, r.c.kms, email)
+	if err != nil {
+		return false, err
+	}
+	var reserved bool
+	_, err = r.c.get(ctx,
+		`SELECT EXISTS (SELECT 1 FROM account_undo WHERE email_mac = $1 AND ($2::bytea IS NULL OR user_id <> $2) AND expires_at >= $3)`,
+		[]any{mac, userIdBytes(exceptUserId), now},
+		&reserved,
+	)
+	return reserved, err
+}
+
+type accountUndoWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r accountUndoWriteRepository) EnsureEmailNotReserved(email string, now time.Time) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, email)
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:        `SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM account_undo WHERE email_mac = $1 AND expires_at >= $2)`,
+			args:       []any{mac, now},
+			mustAffect: true,
+		}, nil
+	})
+}
+
+func (r accountUndoWriteRepository) Create(item *entities.AccountUndo) {
+	undo := *item
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, undo.Email)
+		if err != nil {
+			return statement{}, err
+		}
+		env, err := sealEnvelope(ctx, r.t.kms, accountUndoAad(undo.HashedCode), accountUndoData{Email: undo.Email})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			// clocks of two backends can differ, but a later link must never look older
+			sql: `INSERT INTO account_undo (hashed_code, user_id, email_mac, encrypted_data, encrypted_dek, created_at, expires_at)
+				VALUES ($1, $2, $3, $4, $5, GREATEST($6, (SELECT max(created_at) + interval '1 microsecond' FROM account_undo WHERE user_id = $2)), $7)`,
+			args: []any{undo.HashedCode[:], undo.UserId[:], mac, env.encryptedData, env.encryptedDek, undo.CreatedAt, undo.ExpiresAt},
+		}, nil
+	})
+}
+
+func (r accountUndoWriteRepository) Delete(hashedCode valueobjects.Sha256Hash, now time.Time) {
+	r.t.add(statement{
+		sql:        `DELETE FROM account_undo WHERE hashed_code = $1 AND expires_at >= $2`,
+		args:       []any{hashedCode[:], now},
+		mustAffect: true,
+	})
+}
+
+func (r accountUndoWriteRepository) DeleteNewer(userId valueobjects.UserId, than time.Time) {
+	r.t.add(statement{
+		sql:  `DELETE FROM account_undo WHERE user_id = $1 AND created_at > $2`,
+		args: []any{userId[:], than},
+	})
+}
+
+func (r accountUndoWriteRepository) DeleteExpired(before time.Time, limit int) {
+	r.t.add(statement{
+		sql:  `DELETE FROM account_undo WHERE expires_at < $1 AND hashed_code IN (SELECT hashed_code FROM account_undo WHERE expires_at < $1 LIMIT $2)`,
+		args: []any{before, limit},
+	})
+}
+
 const outboxEventTypeSendEmail = "send_email"
 
 type sendEmailData struct {
-	From          emailAddressData   `json:"from"`
-	To            emailAddressData   `json:"to"`
-	Cc            []emailAddressData `json:"cc,omitempty"`
-	Bcc           []emailAddressData `json:"bcc,omitempty"`
-	SubjectLine   string             `json:"subject_line"`
-	HtmlBody      string             `json:"html_body"`
-	PlainTextBody string             `json:"plain_text_body"`
-	ExpiresAt     *time.Time         `json:"expires_at,omitempty"`
+	From        emailAddressData   `json:"from"`
+	To          emailAddressData   `json:"to"`
+	Cc          []emailAddressData `json:"cc,omitempty"`
+	Bcc         []emailAddressData `json:"bcc,omitempty"`
+	SubjectLine string             `json:"subject_line"`
+	Paragraphs  []string           `json:"paragraphs"`
+	Button      *emailButtonData   `json:"button,omitempty"`
+	ExpiresAt   *time.Time         `json:"expires_at,omitempty"`
 }
 
 type emailAddressData struct {
 	Name    string `json:"name"`
 	Address string `json:"address"`
+}
+
+type emailButtonData struct {
+	Text string `json:"text"`
+	Link string `json:"link"`
 }
 
 func outboxEventAad(id valueobjects.RandomId) []byte {
@@ -897,14 +1279,14 @@ func openOutboxEventData(ctx context.Context, kms ports.KmsClient, id valueobjec
 			return nil, err
 		}
 		return ports.SendEmailOutboxEventData{
-			Header: ports.EmailHeader{
-				From:          mail.Address(data.From),
-				To:            mail.Address(data.To),
-				Cc:            mapSlice(data.Cc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
-				Bcc:           mapSlice(data.Bcc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
-				SubjectLine:   data.SubjectLine,
-				HtmlBody:      data.HtmlBody,
-				PlainTextBody: data.PlainTextBody,
+			Message: ports.EmailMessage{
+				From:        mail.Address(data.From),
+				To:          mail.Address(data.To),
+				Cc:          mapSlice(data.Cc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
+				Bcc:         mapSlice(data.Bcc, func(a emailAddressData) mail.Address { return mail.Address(a) }),
+				SubjectLine: data.SubjectLine,
+				Paragraphs:  data.Paragraphs,
+				Button:      (*ports.EmailButton)(data.Button),
 			},
 			ExpiresAt: data.ExpiresAt,
 		}, nil
@@ -919,14 +1301,14 @@ type outboxEventWriteRepository struct {
 
 func (r outboxEventWriteRepository) SendEmail(id valueobjects.RandomId, data *ports.SendEmailOutboxEventData, now time.Time) {
 	r.create(id, outboxEventTypeSendEmail, sendEmailData{
-		From:          emailAddressData(data.Header.From),
-		To:            emailAddressData(data.Header.To),
-		Cc:            mapSlice(data.Header.Cc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
-		Bcc:           mapSlice(data.Header.Bcc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
-		SubjectLine:   data.Header.SubjectLine,
-		HtmlBody:      data.Header.HtmlBody,
-		PlainTextBody: data.Header.PlainTextBody,
-		ExpiresAt:     data.ExpiresAt,
+		From:        emailAddressData(data.Message.From),
+		To:          emailAddressData(data.Message.To),
+		Cc:          mapSlice(data.Message.Cc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
+		Bcc:         mapSlice(data.Message.Bcc, func(a mail.Address) emailAddressData { return emailAddressData(a) }),
+		SubjectLine: data.Message.SubjectLine,
+		Paragraphs:  data.Message.Paragraphs,
+		Button:      (*emailButtonData)(data.Message.Button),
+		ExpiresAt:   data.ExpiresAt,
 	}, now)
 }
 

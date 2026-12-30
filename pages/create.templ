@@ -27,6 +27,7 @@ templ Create(props CreateProps) {
 		}
 		@components.PasskeyForm(components.PasskeyProps{
 			Ceremony:           components.PasskeyCeremonyCreate,
+			Action:             "/login",
 			ButtonKind:         "primary",
 			Label:              "Create passkey",
 			RpId:               props.RpId,
@@ -42,6 +43,7 @@ templ Create(props CreateProps) {
 			<p class="muted">Already have a passkey on this device? Use it to sign in.</p>
 			@components.PasskeyForm(components.PasskeyProps{
 				Ceremony:   components.PasskeyCeremonyGet,
+				Action:     "/login",
 				ButtonKind: "secondary",
 				Label:      "Use passkey",
 				RpId:       props.RpId,

@@ -5,14 +5,10 @@ import (
 	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"bruger/utils"
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
-	"html"
-	"net/mail"
-	"slices"
+	"log"
 	"time"
 )
 
@@ -20,61 +16,49 @@ var (
 	ErrLoginSessionNotFound            = errors.New("login service: session not found")
 	ErrLoginSessionExpired             = errors.New("login service: session expired")
 	ErrLoginClientNotFound             = errors.New("login service: client not found")
-	ErrLoginMalformedClientData        = errors.New("login service: malformed client data")
-	ErrLoginMalformedAuthenticatorData = errors.New("login service: malformed authenticator data")
-	ErrLoginCeremonyMismatch           = errors.New("login service: ceremony mismatch")
-	ErrLoginChallengeMismatch          = errors.New("login service: challenge mismatch")
-	ErrLoginOriginMismatch             = errors.New("login service: origin mismatch")
-	ErrLoginRpIdMismatch               = errors.New("login service: RP ID mismatch")
-	ErrLoginUserNotVerified            = errors.New("login service: user not verified")
-	ErrLoginCredentialNotFound         = errors.New("login service: credential not found")
-	ErrLoginInvalidSignature           = errors.New("login service: invalid signature")
 	ErrLoginEmailNotVerified           = errors.New("login service: email not verified")
-	ErrLoginCredentialIdMismatch       = errors.New("login service: credential ID mismatch")
-	ErrLoginUnsupportedPasskeyMethod   = errors.New("login service: unsupported passkey method")
-	ErrLoginPasskeyMethodMismatch      = errors.New("login service: passkey method mismatch")
 	ErrLoginUserAlreadyExists          = errors.New("login service: user already exists")
-	ErrLoginCredentialRejected         = errors.New("login service: credential rejected")
-	ErrLoginCredentialAlreadyExists    = errors.New("login service: credential already exists")
 	ErrLoginEmailChanged               = errors.New("login service: account email changed")
+	ErrLoginAccountUndone              = errors.New("login service: account changes undone since the session started")
+	ErrLoginEmailReserved              = errors.New("login service: email is reserved for undoing a change")
 	ErrLoginAccountCreatedConcurrently = errors.New("login service: account created concurrently")
 )
 
+// LoginParams has either an assertion or a registration.
 type LoginParams struct {
-	SessionId         valueobjects.AuthorizationSessionId
-	CredentialId      []byte
-	ClientDataJson    []byte
-	AuthenticatorData []byte
-	Signature         []byte
-	UserId            *valueobjects.UserId
-	PublicKey         []byte
-	PasskeyMethod     *valueobjects.PasskeyMethod
+	SessionId    valueobjects.AuthorizationSessionId
+	Assertion    *PasskeyAssertion
+	Registration *PasskeyRegistration
+	Browser      string
+}
+
+type LoginResult struct {
+	Code     valueobjects.RandomToken
+	Session  *entities.AuthorizationSession
+	Client   *entities.Client
+	Passkeys *AcceptedPasskeys
 }
 
 type LoginService struct {
-	dbClient     ports.DbClient
-	random       ports.Random
-	timeProvider ports.TimeProvider
-	rpIdHash     valueobjects.Sha256Hash
-	origin       string
-	codeTtl      time.Duration
-	emailFrom    mail.Address
-	brandName    string
+	dbClient         ports.DbClient
+	random           ports.Random
+	timeProvider     ports.TimeProvider
+	verifier         *PasskeyVerifier
+	emails           *EmailComposer
+	codeTtl          time.Duration
+	newPasskeyPeriod time.Duration
 }
 
-func NewLoginService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, rpId string, origin string, codeTtl time.Duration, emailFrom mail.Address, brandName string) *LoginService {
-	return &LoginService{dbClient, random, timeProvider, sha256.Sum256([]byte(rpId)), origin, codeTtl, emailFrom, brandName}
+func NewLoginService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, verifier *PasskeyVerifier, emails *EmailComposer, codeTtl time.Duration, newPasskeyPeriod time.Duration) *LoginService {
+	return &LoginService{dbClient, random, timeProvider, verifier, emails, codeTtl, newPasskeyPeriod}
 }
 
-func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobjects.RandomToken, *entities.AuthorizationSession, *entities.Client, error) {
-	var code valueobjects.RandomToken
-	var session *entities.AuthorizationSession
-	var client *entities.Client
+func (s *LoginService) Login(ctx context.Context, params LoginParams) (LoginResult, error) {
+	var result LoginResult
 	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {
 		now := s.timeProvider.Now()
 		hashedSessionId := sha256.Sum256(params.SessionId[:])
-		var err error
-		session, err = conn.AuthorizationSession().Get(ctx, hashedSessionId)
+		session, err := conn.AuthorizationSession().Get(ctx, hashedSessionId)
 		if err != nil {
 			return err
 		}
@@ -84,7 +68,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 		if session.IsExpired(now) {
 			return ErrLoginSessionExpired
 		}
-		client, err = conn.Client().Get(ctx, session.ClientId)
+		client, err := conn.Client().Get(ctx, session.ClientId)
 		if err != nil {
 			return err
 		}
@@ -94,10 +78,12 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 
 		var newUser, existingUser *entities.User
 		var credential *entities.Credential
-		var authData valueobjects.AuthenticatorData
-		isRegistration := params.UserId == nil
+		isRegistration := params.Registration != nil
 		if isRegistration {
-			credential, err = s.verifyRegistration(params, session, now)
+			if !session.IsEmailVerified() {
+				return ErrLoginEmailNotVerified
+			}
+			credential, err = s.verifier.verifyRegistration(*params.Registration, *session.UserId, session.AuthenticatorChallenge, now)
 			if err != nil {
 				return err
 			}
@@ -111,9 +97,18 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 					Email:     *session.Email,
 					CreatedAt: now,
 				}
+			} else {
+				credentialIds, err := conn.Credential().ListIdsByUser(ctx, existingUser.Id)
+				if err != nil {
+					return err
+				}
+				if len(credentialIds) > 0 {
+					restrictedUntil := now.Add(s.newPasskeyPeriod)
+					credential.RestrictedUntil = &restrictedUntil
+				}
 			}
 		} else {
-			authData, credential, err = s.verifyAssertion(ctx, conn, params, session, now)
+			credential, err = s.verifier.verifyAssertion(ctx, conn, *params.Assertion, *params.Assertion.UserId, session.AuthenticatorChallenge, now)
 			if err != nil {
 				return err
 			}
@@ -121,12 +116,17 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 
 		eventId := s.random.GenerateId()
 		for range 5 {
-			code = s.random.GenerateToken()
+			code := s.random.GenerateToken()
 			hashedCode := sha256.Sum256(code[:])
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationSession().Delete(session.HashedId)
 				if newUser != nil {
 					tx.User().Create(newUser)
+					// after Create, which fails or waits while another account still has this email
+					tx.AccountUndo().EnsureEmailNotReserved(newUser.Email, now)
+				}
+				if existingUser != nil {
+					tx.User().EnsureEmailUnchanged(existingUser.Id, existingUser.Email, session.CreatedAt)
 				}
 				if isRegistration {
 					tx.Credential().Create(credential)
@@ -137,6 +137,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 					HashedValue:   hashedCode,
 					UserId:        credential.UserId,
 					ClientId:      client.Id,
+					CredentialId:  credential.Id,
 					CodeChallenge: session.CodeChallenge,
 					Nonce:         session.Nonce,
 					CreatedAt:     now,
@@ -144,11 +145,17 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 				})
 				if existingUser != nil {
 					tx.OutboxEvent().SendEmail(eventId, &ports.SendEmailOutboxEventData{
-						Header: s.newPasskeyAddedEmail(existingUser.Email, client.Name, now),
+						Message: s.emails.passkeyAdded(existingUser.Email, credential, params.Browser, client.Name, now),
 					}, now)
 				}
 			})
 			if err == nil {
+				result = LoginResult{
+					Code:     code,
+					Session:  session,
+					Client:   client,
+					Passkeys: s.acceptedPasskeys(ctx, conn, credential.UserId),
+				}
 				return nil
 			}
 			if !errors.Is(err, ports.ErrTransactionFailed) {
@@ -176,6 +183,18 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 				if emailOwner != nil {
 					return ErrLoginAccountCreatedConcurrently
 				}
+				isReserved, err := conn.AccountUndo().IsEmailReserved(ctx, newUser.Email, nil, now)
+				if err != nil {
+					return err
+				}
+				if isReserved {
+					return ErrLoginEmailReserved
+				}
+			}
+			if existingUser != nil {
+				if _, err := s.verifySessionUser(ctx, conn, session); err != nil {
+					return err
+				}
 			}
 			if isRegistration {
 				existingCredential, err := conn.Credential().Get(ctx, credential.Id)
@@ -183,10 +202,10 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 					return err
 				}
 				if existingCredential != nil {
-					return ErrLoginCredentialAlreadyExists
+					return ErrPasskeyAlreadyExists
 				}
 			} else {
-				credential, err = s.assertCredential(ctx, conn, params, authData, now)
+				credential, err = s.verifier.verifyAssertion(ctx, conn, *params.Assertion, *params.Assertion.UserId, session.AuthenticatorChallenge, now)
 				if err != nil {
 					return err
 				}
@@ -194,41 +213,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (valueobje
 		}
 		return ports.ErrTransactionOutOfRetries
 	})
-	return code, session, client, err
-}
-
-func (s *LoginService) verifyAssertion(ctx context.Context, conn ports.DbConnection, params LoginParams, session *entities.AuthorizationSession, now time.Time) (valueobjects.AuthenticatorData, *entities.Credential, error) {
-	if err := s.verifyClientData(params.ClientDataJson, valueobjects.ClientDataTypeGet, session); err != nil {
-		return valueobjects.AuthenticatorData{}, nil, err
-	}
-	authData, err := s.verifyAuthenticatorData(params.AuthenticatorData)
-	if err != nil {
-		return valueobjects.AuthenticatorData{}, nil, err
-	}
-	credential, err := s.assertCredential(ctx, conn, params, authData, now)
-	if err != nil {
-		return valueobjects.AuthenticatorData{}, nil, err
-	}
-	return authData, credential, nil
-}
-
-func (s *LoginService) assertCredential(ctx context.Context, conn ports.DbConnection, params LoginParams, authData valueobjects.AuthenticatorData, now time.Time) (*entities.Credential, error) {
-	credential, err := conn.Credential().Get(ctx, params.CredentialId)
-	if err != nil {
-		return nil, err
-	}
-	if credential == nil || credential.UserId != *params.UserId {
-		return nil, ErrLoginCredentialNotFound
-	}
-	clientDataHash := sha256.Sum256(params.ClientDataJson)
-	signedData := slices.Concat(params.AuthenticatorData, clientDataHash[:])
-	if err := credential.Method.Verify(credential.PublicKey, signedData, params.Signature); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrLoginInvalidSignature, err)
-	}
-	if err := credential.RecordAssertion(authData, now); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrLoginCredentialRejected, err)
-	}
-	return credential, nil
+	return result, err
 }
 
 func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (*entities.User, error) {
@@ -239,75 +224,26 @@ func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConne
 	if utils.NormalizeEmail(user.Email) != utils.NormalizeEmail(*session.Email) {
 		return nil, ErrLoginEmailChanged
 	}
+	if user.IsUndoneSince(session.CreatedAt) {
+		return nil, ErrLoginAccountUndone
+	}
 	return user, nil
 }
 
-func (s *LoginService) newPasskeyAddedEmail(to string, clientName string, now time.Time) ports.EmailHeader {
-	what := fmt.Sprintf("A new passkey was added to your %s account on %s, while signing in to %s. It can now be used to sign in to your account.",
-		s.brandName, now.UTC().Format("2 January 2006 at 15:04 UTC"), clientName)
-	const (
-		expected   = "If this was you, you don't need to do anything."
-		unexpected = "If it wasn't you, someone else can read your email: a passkey can only be added by opening a link sent to this address. Change your email password now."
-	)
-	return ports.EmailHeader{
-		From:          s.emailFrom,
-		To:            mail.Address{Address: to},
-		SubjectLine:   fmt.Sprintf("A passkey was added to your %s account", s.brandName),
-		PlainTextBody: what + "\n\n" + expected + "\n\n" + unexpected + "\n",
-		HtmlBody:      "<p>" + html.EscapeString(what) + "</p><p>" + html.EscapeString(expected) + "</p><p>" + html.EscapeString(unexpected) + "</p>",
-	}
-}
-
-func (s *LoginService) verifyRegistration(params LoginParams, session *entities.AuthorizationSession, now time.Time) (*entities.Credential, error) {
-	if !session.IsEmailVerified() {
-		return nil, ErrLoginEmailNotVerified
-	}
-	if err := s.verifyClientData(params.ClientDataJson, valueobjects.ClientDataTypeCreate, session); err != nil {
-		return nil, err
-	}
-	authData, err := s.verifyAuthenticatorData(params.AuthenticatorData)
+// the sign-in is already saved, so it must succeed even if the passkeys can't be read
+func (s *LoginService) acceptedPasskeys(ctx context.Context, conn ports.DbConnection, userId valueobjects.UserId) *AcceptedPasskeys {
+	user, err := conn.User().Get(ctx, userId)
 	if err != nil {
-		return nil, err
+		log.Printf("login service: reading the user for password managers: %v", err)
+		return nil
 	}
-	if authData.CredentialId == nil || !bytes.Equal(authData.CredentialId, params.CredentialId) {
-		return nil, ErrLoginCredentialIdMismatch
-	}
-	if params.PasskeyMethod == nil {
-		return nil, ErrLoginUnsupportedPasskeyMethod
-	}
-	if err := params.PasskeyMethod.ValidatePublicKey(params.PublicKey); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrLoginPasskeyMethodMismatch, err)
-	}
-	return entities.NewCredential(*session.UserId, authData, *params.PasskeyMethod, params.PublicKey, now), nil
-}
-
-func (s *LoginService) verifyClientData(raw []byte, ceremony valueobjects.ClientDataType, session *entities.AuthorizationSession) error {
-	clientData, err := valueobjects.ParseClientData(raw)
+	credentialIds, err := conn.Credential().ListIdsByUser(ctx, userId)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrLoginMalformedClientData, err)
+		log.Printf("login service: reading passkeys for password managers: %v", err)
+		return nil
 	}
-	if clientData.Type != ceremony {
-		return ErrLoginCeremonyMismatch
+	if user == nil || len(credentialIds) == 0 {
+		return nil
 	}
-	if !bytes.Equal(clientData.Challenge, session.AuthenticatorChallenge[:]) {
-		return ErrLoginChallengeMismatch
-	}
-	if clientData.CrossOrigin || clientData.Origin != s.origin {
-		return ErrLoginOriginMismatch
-	}
-	return nil
-}
-
-func (s *LoginService) verifyAuthenticatorData(raw []byte) (valueobjects.AuthenticatorData, error) {
-	authData, err := valueobjects.ParseAuthenticatorData(raw)
-	if err != nil {
-		return valueobjects.AuthenticatorData{}, fmt.Errorf("%w: %w", ErrLoginMalformedAuthenticatorData, err)
-	}
-	if authData.RpIdHash != s.rpIdHash {
-		return valueobjects.AuthenticatorData{}, ErrLoginRpIdMismatch
-	}
-	if !authData.UserPresent || !authData.UserVerified {
-		return valueobjects.AuthenticatorData{}, ErrLoginUserNotVerified
-	}
-	return authData, nil
+	return &AcceptedPasskeys{user.Id, user.Email, credentialIds}
 }

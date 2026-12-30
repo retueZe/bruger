@@ -98,6 +98,7 @@ services:
       LISTEN_ADDR: :8000
       RP_ID: bruger.test
       BRAND_NAME: Bruger
+      ACCOUNT_CLIENT_ID: YWNjb3VudC1wYWdl
       EMAIL_FROM: ${EMAIL_FROM:-Bruger <no-reply@bruger.test>}
       DATABASE_URL: *database-url
     volumes:

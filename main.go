@@ -7,11 +7,14 @@ import (
 	"bruger/adapters"
 	"bruger/app"
 	"bruger/controllers"
+	"bruger/domain/entities"
+	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"bruger/utils"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -37,6 +40,8 @@ import (
 const (
 	emailBudgetBurst  = 50
 	emailBudgetRefill = 6 * time.Second
+	newPasskeyPeriod  = 72 * time.Hour
+	accountUndoTtl    = 7 * 24 * time.Hour
 )
 
 func main() {
@@ -153,6 +158,15 @@ type settings struct {
 	kmsSigningKeyId       string
 	tokenSigningAlgorithm string
 	tokenKeyId            string
+	accountClientId       valueobjects.ClientId
+}
+
+func (s settings) accountUrl() string {
+	return s.origin + "/account"
+}
+
+func (s settings) accountRedirectUri() string {
+	return s.accountUrl() + "/callback"
 }
 
 func loadSettings() (settings, error) {
@@ -177,6 +191,7 @@ func loadSettings() (settings, error) {
 		tokenKeyId:            required("TOKEN_KEY_ID"),
 	}
 	emailFrom := required("EMAIL_FROM")
+	accountClientId := required("ACCOUNT_CLIENT_ID")
 	if len(missing) > 0 {
 		return settings{}, fmt.Errorf("missing environment variables: %s", strings.Join(missing, ", "))
 	}
@@ -204,6 +219,10 @@ func loadSettings() (settings, error) {
 		return settings{}, fmt.Errorf("EMAIL_FROM: %w", err)
 	}
 	s.emailFrom = *from
+	clientId, err := base64.RawURLEncoding.Strict().DecodeString(accountClientId)
+	if err != nil || copy(s.accountClientId[:], clientId) != len(clientId) || len(clientId) != len(s.accountClientId) {
+		return settings{}, fmt.Errorf("ACCOUNT_CLIENT_ID: must be %d bytes in base64url", len(s.accountClientId))
+	}
 	return s, nil
 }
 
@@ -328,6 +347,10 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("checking user email MACs with %s: %w", s.kmsMacKeyId, err)
 	}
 
+	if err := checkAccountClient(ctx, s, dbClient); err != nil {
+		return nil, fmt.Errorf("checking the account page client: %w", err)
+	}
+
 	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
 	if err != nil {
 		return nil, err
@@ -351,14 +374,38 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	}, nil
 }
 
+func checkAccountClient(ctx context.Context, s settings, dbClient ports.DbClient) error {
+	var client *entities.Client
+	err := dbClient.Connect(ctx, func(conn ports.DbConnection) error {
+		var err error
+		client, err = conn.Client().Get(ctx, s.accountClientId)
+		return err
+	})
+	switch {
+	case err != nil:
+		return err
+	case client == nil:
+		return errors.New("no client has the ID in ACCOUNT_CLIENT_ID")
+	case client.RedirectUri != s.accountRedirectUri():
+		return fmt.Errorf("its redirect URI is %s, want %s", client.RedirectUri, s.accountRedirectUri())
+	case len(client.HashedSecrets) > 0:
+		return errors.New("it must not have a secret")
+	default:
+		return nil
+	}
+}
+
 func newRouter(s settings, deps *dependencies) http.Handler {
 	authorizeService := app.NewAuthorizeService(deps.dbClient, deps.random, deps.timeProvider, 15*time.Minute)
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
-	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, s.rpId, s.origin, 5*time.Minute, s.emailFrom, s.brandName)
-	emailService := app.NewEmailService(deps.dbClient, deps.emailBudget, deps.random, deps.timeProvider, s.emailFrom, s.origin+"/create", []app.EmailVerificationLimit{
+	passkeyVerifier := app.NewPasskeyVerifier(s.rpId, s.origin)
+	emailComposer := app.NewEmailComposer(s.emailFrom, s.brandName, s.origin+"/create", s.accountUrl())
+	verificationLimiter := app.NewVerificationLimiter(deps.emailBudget, deps.timeProvider, []app.EmailVerificationLimit{
 		{Window: time.Hour, MaxCount: 3},
 		{Window: 24 * time.Hour, MaxCount: 10},
 	})
+	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, emailComposer, 5*time.Minute, newPasskeyPeriod)
+	emailService := app.NewEmailService(deps.dbClient, deps.random, deps.timeProvider, verificationLimiter, emailComposer)
 	tokenService := app.NewTokenService(deps.dbClient, deps.random, deps.timeProvider, deps.tokenSigner, s.origin, app.TokenLifetimes{
 		AccessToken:      10 * time.Minute,
 		IdToken:          10 * time.Minute,
@@ -367,14 +414,20 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	})
 	revokeService := app.NewRevokeService(deps.dbClient)
 	userinfoService := app.NewUserinfoService(deps.dbClient, deps.timeProvider, deps.tokenSigner, s.origin)
+	accountService := app.NewAccountService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, emailComposer, s.accountClientId, time.Hour, accountUndoTtl)
+	emailChangeService := app.NewEmailChangeService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, verificationLimiter, emailComposer, time.Hour, accountUndoTtl)
+	undoService := app.NewUndoService(deps.dbClient, deps.random, deps.timeProvider, emailComposer)
 
 	authorizeController := controllers.NewAuthorizeController(authorizeService, s.rpId, s.brandName)
 	createController := controllers.NewCreateController(createService, s.rpId, s.brandName)
-	passkeyController := controllers.NewPasskeyController(loginService)
+	passkeyController := controllers.NewPasskeyController(loginService, s.rpId)
 	emailController := controllers.NewEmailController(emailService)
 	tokenController := controllers.NewTokenController(tokenService, s.brandName)
 	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
 	userinfoController := controllers.NewUserinfoController(userinfoService, s.brandName)
+	accountController := controllers.NewAccountController(accountService, s.accountClientId, s.accountRedirectUri(), s.rpId, s.brandName)
+	emailChangeController := controllers.NewEmailChangeController(emailChangeService, s.brandName)
+	undoController := controllers.NewUndoController(undoService, s.brandName)
 	healthController := controllers.NewHealthController(deps.ping)
 
 	mux := http.NewServeMux()
@@ -386,6 +439,20 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	mux.HandleFunc("POST /revoke", revokeController.Post)
 	mux.HandleFunc("GET /userinfo", userinfoController.Post)
 	mux.HandleFunc("POST /userinfo", userinfoController.Post)
+	mux.HandleFunc("GET /account", accountController.Get)
+	mux.HandleFunc("GET /account/callback", accountController.Callback)
+	mux.HandleFunc("GET /account/email/confirm", emailChangeController.Confirm)
+	mux.HandleFunc("GET /account/undo", undoController.Get)
 	mux.HandleFunc("GET /health", healthController.Get)
+
+	sameOrigin := http.NewCrossOriginProtection()
+	handleSameOrigin := func(pattern string, handler http.HandlerFunc) {
+		mux.Handle(pattern, sameOrigin.Handler(handler))
+	}
+	handleSameOrigin("POST /account/sign-out", accountController.SignOut)
+	handleSameOrigin("POST /account/passkeys", accountController.AddPasskey)
+	handleSameOrigin("POST /account/passkeys/remove", accountController.RemovePasskey)
+	handleSameOrigin("POST /account/email", emailChangeController.Request)
+	handleSameOrigin("POST /account/undo", undoController.Post)
 	return mux
 }

@@ -1,0 +1,82 @@
+package adapters
+
+import (
+	"bruger/ports"
+	"strings"
+)
+
+// Tables and inline styles, because many mail clients ignore anything else. The colors are those of layouts/default.css.
+templ emailLayout(message *ports.EmailMessage) {
+	<!DOCTYPE html>
+	<html lang="en">
+		<head>
+			<meta charset="utf-8"/>
+			<meta name="viewport" content="width=device-width, initial-scale=1"/>
+			<meta name="color-scheme" content="light dark"/>
+			<meta name="supported-color-schemes" content="light dark"/>
+			<title>{ message.SubjectLine }</title>
+			<style>
+				:root { color-scheme: light dark; }
+				@media (prefers-color-scheme: dark) {
+					.background { background: #111114 !important; }
+					.card { background: #1b1b1f !important; border-color: #2f2f35 !important; }
+					.line { border-color: #2f2f35 !important; }
+					.text { color: #f1f1f4 !important; }
+					.muted { color: #a3a3ad !important; }
+					.button { background: #7d97ff !important; }
+					.button a { color: #0d0d12 !important; }
+				}
+			</style>
+		</head>
+		<body class="background" style="margin: 0; padding: 0; background: #f4f4f6;">
+			<table role="presentation" class="background" width="100%" cellpadding="0" cellspacing="0" border="0" style="background: #f4f4f6;">
+				<tr>
+					<td align="center" style="padding: 32px 16px;">
+						<table role="presentation" width="480" cellpadding="0" cellspacing="0" border="0" style="width: 100%; max-width: 480px;">
+							<tr>
+								<td class="card" style="padding: 32px; background: #ffffff; border: 1px solid #dedee3; border-radius: 16px; font-family: -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; text-align: left;">
+									if message.From.Name != "" {
+										<p class="muted" style="margin: 0 0 20px; color: #63636b; font-size: 14px; line-height: 20px; font-weight: 600;">{ message.From.Name }</p>
+									}
+									<h1 class="text" style="margin: 0 0 16px; color: #1c1c21; font-size: 22px; line-height: 29px; font-weight: 700;">{ message.SubjectLine }</h1>
+									for _, paragraph := range message.Paragraphs {
+										@emailParagraph(strings.Split(paragraph, "\n"))
+									}
+									if message.Button != nil {
+										@emailButton(message.Button)
+										<p class="muted line" style="margin: 0; padding: 16px 0 0; border-top: 1px solid #dedee3; color: #63636b; font-size: 13px; line-height: 19px; word-break: break-word;">
+											If the button doesn't work, copy this link into your browser:
+											<br/>
+											<a class="muted" href={ templ.SafeURL(message.Button.Link) } style="color: #63636b; word-break: break-all;">{ message.Button.Link }</a>
+										</p>
+									}
+								</td>
+							</tr>
+						</table>
+					</td>
+				</tr>
+			</table>
+		</body>
+	</html>
+}
+
+templ emailParagraph(lines []string) {
+	<p class="text" style="margin: 0 0 16px; color: #1c1c21; font-size: 16px; line-height: 24px; word-break: break-word;">
+		for i, line := range lines {
+			if i > 0 {
+				<br/>
+			}
+			{ line }
+		}
+	</p>
+}
+
+templ emailButton(button *ports.EmailButton) {
+	<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 8px 0 24px;">
+		<tr>
+			<td class="button" align="center" bgcolor="#2e55e6" style="background: #2e55e6; border-radius: 10px; mso-padding-alt: 12px 16px;">
+				<a href={ templ.SafeURL(button.Link) } style="display: block; padding: 12px 16px; color: #ffffff; font-size: 16px; line-height: 24px; font-weight: 600; text-decoration: none;">{ button.Text }</a>
+			</td>
+		</tr>
+	</table>
+}

@@ -123,6 +123,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 				Id:                 valueobjects.UserSessionId(s.random.GenerateId()),
 				UserId:             user.Id,
 				ClientId:           client.Id,
+				CredentialId:       code.CredentialId,
 				HashedRefreshToken: sha256.Sum256(refreshToken[:]),
 				AuthenticatedAt:    code.CreatedAt,
 				CreatedAt:          now,

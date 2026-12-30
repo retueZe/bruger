@@ -13,10 +13,14 @@ type CleanupResult struct {
 	AuthorizationCodes       int64
 	UserSessions             int64
 	EmailVerificationWindows int64
+	AccountSessions          int64
+	EmailChanges             int64
+	AccountUndos             int64
 }
 
 func (r CleanupResult) Total() int64 {
-	return r.AuthorizationSessions + r.AuthorizationCodes + r.UserSessions + r.EmailVerificationWindows
+	return r.AuthorizationSessions + r.AuthorizationCodes + r.UserSessions + r.EmailVerificationWindows +
+		r.AccountSessions + r.EmailChanges + r.AccountUndos
 }
 
 type CleanupService struct {
@@ -67,6 +71,27 @@ func (s *CleanupService) Run(ctx context.Context) (CleanupResult, error) {
 				tx.EmailVerificationWindow().DeleteExpired(before, limit)
 			},
 			&result.EmailVerificationWindows,
+		},
+		{
+			"account sessions",
+			func(tx ports.Transaction, before time.Time, limit int) {
+				tx.AccountSession().DeleteExpired(before, limit)
+			},
+			&result.AccountSessions,
+		},
+		{
+			"email changes",
+			func(tx ports.Transaction, before time.Time, limit int) {
+				tx.EmailChange().DeleteExpired(before, limit)
+			},
+			&result.EmailChanges,
+		},
+		{
+			"account undos",
+			func(tx ports.Transaction, before time.Time, limit int) {
+				tx.AccountUndo().DeleteExpired(before, limit)
+			},
+			&result.AccountUndos,
 		},
 	}
 	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {

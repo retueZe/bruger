@@ -12,16 +12,17 @@ var (
 )
 
 type Credential struct {
-	Id             []byte
-	UserId         valueobjects.UserId
-	Method         valueobjects.PasskeyMethod
-	PublicKey      []byte
-	Aaguid         valueobjects.Aaguid
-	SignCount      uint32
-	BackupEligible bool
-	BackedUp       bool
-	CreatedAt      time.Time
-	LastUsedAt     time.Time
+	Id              []byte
+	UserId          valueobjects.UserId
+	Method          valueobjects.PasskeyMethod
+	PublicKey       []byte
+	Aaguid          valueobjects.Aaguid
+	SignCount       uint32
+	BackupEligible  bool
+	BackedUp        bool
+	CreatedAt       time.Time
+	LastUsedAt      time.Time
+	RestrictedUntil *time.Time
 }
 
 func NewCredential(userId valueobjects.UserId, authData valueobjects.AuthenticatorData, method valueobjects.PasskeyMethod, publicKey []byte, now time.Time) *Credential {
@@ -37,6 +38,10 @@ func NewCredential(userId valueobjects.UserId, authData valueobjects.Authenticat
 		CreatedAt:      now,
 		LastUsedAt:     now,
 	}
+}
+
+func (c *Credential) IsRestricted(now time.Time) bool {
+	return c.RestrictedUntil != nil && now.Before(*c.RestrictedUntil)
 }
 
 func (c *Credential) RecordAssertion(authData valueobjects.AuthenticatorData, now time.Time) error {

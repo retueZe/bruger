@@ -32,6 +32,7 @@ templ Authorize(props AuthorizeProps) {
 			<p class="muted">Already have a passkey? Use it to sign in.</p>
 			@components.PasskeyForm(components.PasskeyProps{
 				Ceremony:   components.PasskeyCeremonyGet,
+				Action:     "/login",
 				ButtonKind: "primary",
 				Label:      "Use passkey",
 				RpId:       props.RpId,
