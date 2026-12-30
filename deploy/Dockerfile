@@ -4,7 +4,7 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    go generate . && CGO_ENABLED=0 go build -trimpath -o /out/ . ./cmd/cleanup ./cmd/outboxrelay
+    go generate . && CGO_ENABLED=0 go build -trimpath -o /out/ . ./cmd/cleanup ./cmd/jwks ./cmd/outboxrelay
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS backend
 WORKDIR /app
@@ -21,5 +21,6 @@ ENTRYPOINT ["/app/outboxrelay"]
 
 FROM amazon/aws-cli:2.44.1@sha256:376715c9991e3370ee6580edaf4eaf488a4d9a04274b35bd9db76771f9e0d959 AS init
 COPY --from=build /src/build/static /static
+COPY --from=build /out/jwks /usr/local/bin/jwks
 COPY deploy/init.sh /init.sh
 ENTRYPOINT ["bash", "/init.sh"]

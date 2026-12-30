@@ -155,9 +155,9 @@ type settings struct {
 	databaseUrl           string
 	kmsDataKeyId          string
 	kmsMacKeyId           string
-	kmsSigningKeyId       string
+	tokenSigningKeys      []adapters.TokenSigningKey
+	tokenActiveKeyId      string
 	tokenSigningAlgorithm string
-	tokenKeyId            string
 	accountClientId       valueobjects.ClientId
 }
 
@@ -186,10 +186,10 @@ func loadSettings() (settings, error) {
 		databaseUrl:           required("DATABASE_URL"),
 		kmsDataKeyId:          required("KMS_DATA_KEY_ID"),
 		kmsMacKeyId:           required("KMS_MAC_KEY_ID"),
-		kmsSigningKeyId:       required("KMS_SIGNING_KEY_ID"),
+		tokenActiveKeyId:      required("TOKEN_ACTIVE_KEY_ID"),
 		tokenSigningAlgorithm: optional("TOKEN_SIGNING_ALGORITHM", adapters.TokenAlgorithmEs256),
-		tokenKeyId:            required("TOKEN_KEY_ID"),
 	}
+	tokenSigningKeys := required("TOKEN_SIGNING_KEYS")
 	emailFrom := required("EMAIL_FROM")
 	accountClientId := required("ACCOUNT_CLIENT_ID")
 	if len(missing) > 0 {
@@ -210,6 +210,9 @@ func loadSettings() (settings, error) {
 	}
 	if strings.Contains(s.kmsMacKeyId, "alias/") {
 		return settings{}, errors.New("KMS_MAC_KEY_ID: must be a key ID or key ARN, not an alias")
+	}
+	if s.tokenSigningKeys, err = adapters.ParseTokenSigningKeys(tokenSigningKeys); err != nil {
+		return settings{}, fmt.Errorf("TOKEN_SIGNING_KEYS: %w", err)
 	}
 	if !isDisplayText(s.brandName) {
 		return settings{}, errors.New("BRAND_NAME: must be printable text without surrounding spaces")
@@ -351,16 +354,16 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("checking the account page client: %w", err)
 	}
 
-	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.kmsSigningKeyId, s.tokenKeyId, s.tokenSigningAlgorithm)
+	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.tokenSigningKeys, s.tokenActiveKeyId, s.tokenSigningAlgorithm)
 	if err != nil {
 		return nil, err
 	}
 	signature, err := tokenSigner.Sign(ctx, []byte("startup"))
 	if err != nil {
-		return nil, fmt.Errorf("signing with %s: %w", s.kmsSigningKeyId, err)
+		return nil, fmt.Errorf("signing with %s: %w", s.tokenActiveKeyId, err)
 	}
-	if !tokenSigner.Verify([]byte("startup"), signature) {
-		return nil, fmt.Errorf("signing with %s: signature does not verify with its public key", s.kmsSigningKeyId)
+	if !tokenSigner.Verify(s.tokenActiveKeyId, []byte("startup"), signature) {
+		return nil, fmt.Errorf("signing with %s: signature does not verify with its public key", s.tokenActiveKeyId)
 	}
 
 	return &dependencies{

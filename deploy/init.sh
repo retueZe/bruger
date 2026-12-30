@@ -18,9 +18,13 @@ ensure_key "$KMS_DATA_KEY_ID" \
 ensure_key "$KMS_MAC_KEY_ID" \
     "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$KMS_MAC_KEY_ID\"},{\"TagKey\":\"_custom_key_material_\",\"TagValue\":\"$MAC_KEY_MATERIAL\"}]" \
     --description "email lookup" --key-spec HMAC_256 --key-usage GENERATE_VERIFY_MAC
-ensure_key "$KMS_SIGNING_KEY_ID" \
-    "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$KMS_SIGNING_KEY_ID\"}]" \
-    --description "token signing" --key-spec ECC_NIST_P256 --key-usage SIGN_VERIFY
+IFS=, read -ra signing_keys <<<"$TOKEN_SIGNING_KEYS"
+for signing_key in "${signing_keys[@]}"; do
+    id=${signing_key#*=}
+    ensure_key "$id" \
+        "[{\"TagKey\":\"_custom_id_\",\"TagValue\":\"$id\"}]" \
+        --description "token signing" --key-spec ECC_NIST_P256 --key-usage SIGN_VERIFY
+done
 
 if ! aws s3api head-bucket --bucket "$BUCKET" >/dev/null 2>&1; then
     aws s3api create-bucket --bucket "$BUCKET" >/dev/null
@@ -32,22 +36,6 @@ echo "static files uploaded"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-
-b64url() {
-    base64 -w0 | tr '+/' '-_' | tr -d '='
-}
-
-aws kms get-public-key --key-id "$KMS_SIGNING_KEY_ID" --query PublicKey --output text | base64 -d >"$work/key.der"
-if [ "$(wc -c <"$work/key.der")" -ne 91 ]; then
-    echo "signing key is not an uncompressed P-256 public key" >&2
-    exit 1
-fi
-x=$(tail -c 64 "$work/key.der" | head -c 32 | b64url)
-y=$(tail -c 32 "$work/key.der" | b64url)
-
-cat >"$work/jwks.json" <<EOF
-{"keys":[{"kty":"EC","crv":"P-256","x":"$x","y":"$y","kid":"$TOKEN_KEY_ID","alg":"ES256","use":"sig"}]}
-EOF
 
 cat >"$work/openid-configuration.json" <<EOF
 {
@@ -73,8 +61,8 @@ cat >"$work/openid-configuration.json" <<EOF
 }
 EOF
 
-aws s3api put-object --bucket "$BUCKET" --key jwks --body "$work/jwks.json" \
-    --content-type application/json --cache-control "public, max-age=300" >/dev/null
 aws s3api put-object --bucket "$BUCKET" --key .well-known/openid-configuration --body "$work/openid-configuration.json" \
     --content-type application/json --cache-control "public, max-age=300" >/dev/null
-echo "jwks and openid-configuration uploaded"
+echo "openid-configuration uploaded"
+
+jwks

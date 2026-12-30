@@ -63,34 +63,34 @@ func (s *UserinfoService) Get(ctx context.Context, accessToken string) (*Userinf
 }
 
 func (s *UserinfoService) verifyAccessToken(token string) (*accessTokenClaims, error) {
-	header, err := encodeJwtSegment(jwtHeader{Algorithm: s.signer.Algorithm(), KeyId: s.signer.KeyId(), Type: accessTokenType})
-	if err != nil {
-		return nil, err
-	}
-	rest, ok := strings.CutPrefix(token, header+".")
-	if !ok {
+	segments := strings.Split(token, ".")
+	if len(segments) != 3 {
 		return nil, ErrUserinfoInvalidToken
 	}
-	payload, encodedSignature, ok := strings.Cut(rest, ".")
-	if !ok || strings.Contains(encodedSignature, ".") {
+	var header jwtHeader
+	if err := decodeJwtSegment(segments[0], &header); err != nil || header.Type != accessTokenType || header.Algorithm != s.signer.Algorithm() {
 		return nil, ErrUserinfoInvalidToken
 	}
-	signature, err := jwtEncoding.DecodeString(encodedSignature)
-	if err != nil || !s.signer.Verify([]byte(header+"."+payload), signature) {
-		return nil, ErrUserinfoInvalidToken
-	}
-	rawClaims, err := jwtEncoding.DecodeString(payload)
-	if err != nil {
+	signature, err := jwtEncoding.DecodeString(segments[2])
+	if err != nil || !s.signer.Verify(header.KeyId, []byte(segments[0]+"."+segments[1]), signature) {
 		return nil, ErrUserinfoInvalidToken
 	}
 	var claims accessTokenClaims
-	if err := json.Unmarshal(rawClaims, &claims); err != nil || claims.Issuer != s.issuer || !slices.Contains(claims.Audience, s.issuer) {
+	if err := decodeJwtSegment(segments[1], &claims); err != nil || claims.Issuer != s.issuer || !slices.Contains(claims.Audience, s.issuer) {
 		return nil, ErrUserinfoInvalidToken
 	}
 	if s.timeProvider.Now().Unix() >= claims.Expires {
 		return nil, ErrUserinfoTokenExpired
 	}
 	return &claims, nil
+}
+
+func decodeJwtSegment(segment string, value any) error {
+	b, err := jwtEncoding.DecodeString(segment)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(b, value)
 }
 
 func decodeJwtBytes(s string, dst []byte) bool {
