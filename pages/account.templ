@@ -19,6 +19,8 @@ type AccountProps struct {
 	AcceptedPasskeys string
 	Passkeys         []AccountPasskeyProps
 	SignIns          []AccountSignInProps
+	Events           []AccountEventProps
+	EventsFailed     bool
 }
 
 type AccountPasskeyProps struct {
@@ -34,6 +36,11 @@ type AccountSignInProps struct {
 	ClientName string
 	At         string
 	Passkey    string
+}
+
+type AccountEventProps struct {
+	Title   string
+	Details string
 }
 
 type AccountMessageProps struct {
@@ -118,6 +125,25 @@ templ Account(props AccountProps) {
 				</ul>
 			}
 		</section>
+		if props.EventsFailed {
+			<section>
+				<h2>Recent activity</h2>
+				<p class="muted">We can't show your recent activity right now. Try again in a few minutes.</p>
+			</section>
+		} else if len(props.Events) > 0 {
+			<section>
+				<h2>Recent activity</h2>
+				<p class="muted">Your latest activity from the last 90 days. If you don't recognize something, remove the passkeys you don't know.</p>
+				<ul class="account-list">
+					for _, event := range props.Events {
+						<li>
+							<strong>{ event.Title }</strong>
+							<p class="muted">{ event.Details }</p>
+						</li>
+					}
+				</ul>
+			</section>
+		}
 		@signOutForm()
 	}
 }

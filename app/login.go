@@ -108,7 +108,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (LoginResu
 				}
 			}
 		} else {
-			credential, err = s.verifier.verifyAssertion(ctx, conn, *params.Assertion, *params.Assertion.UserId, session.AuthenticatorChallenge, now)
+			credential, err = s.verifyAssertion(ctx, conn, *params.Assertion, session, now)
 			if err != nil {
 				return err
 			}
@@ -120,19 +120,25 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (LoginResu
 			hashedCode := sha256.Sum256(code[:])
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationSession().Delete(session.HashedId)
+				event := entities.SecurityEvent{UserId: credential.UserId, ClientId: &client.Id, CredentialId: credential.Id, CreatedAt: now}
 				if newUser != nil {
 					tx.User().Create(newUser)
 					// after Create, which fails or waits while another account still has this email
 					tx.AccountUndo().EnsureEmailNotReserved(newUser.Email, now)
+					event.Type = valueobjects.SecurityEventAccountCreated
+					recordSecurityEvent(ctx, tx, s.random, event)
 				}
 				if existingUser != nil {
 					tx.User().EnsureEmailUnchanged(existingUser.Id, existingUser.Email, session.CreatedAt)
 				}
 				if isRegistration {
 					tx.Credential().Create(credential)
+					event.Type = valueobjects.SecurityEventPasskeyRegistered
 				} else {
 					tx.Credential().RecordAssertion(credential)
+					event.Type = valueobjects.SecurityEventLoginSucceeded
 				}
+				recordSecurityEvent(ctx, tx, s.random, event)
 				tx.AuthorizationCode().Create(&entities.AuthorizationCode{
 					HashedValue:   hashedCode,
 					UserId:        credential.UserId,
@@ -205,7 +211,7 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (LoginResu
 					return ErrPasskeyAlreadyExists
 				}
 			} else {
-				credential, err = s.verifier.verifyAssertion(ctx, conn, *params.Assertion, *params.Assertion.UserId, session.AuthenticatorChallenge, now)
+				credential, err = s.verifyAssertion(ctx, conn, *params.Assertion, session, now)
 				if err != nil {
 					return err
 				}
@@ -214,6 +220,26 @@ func (s *LoginService) Login(ctx context.Context, params LoginParams) (LoginResu
 		return ports.ErrTransactionOutOfRetries
 	})
 	return result, err
+}
+
+func (s *LoginService) verifyAssertion(ctx context.Context, conn ports.DbConnection, assertion PasskeyAssertion, session *entities.AuthorizationSession, now time.Time) (*entities.Credential, error) {
+	credential, err := s.verifier.verifyAssertion(ctx, conn, assertion, *assertion.UserId, session.AuthenticatorChallenge, now)
+	if reason := passkeyRejectionReason(err); reason != "" {
+		_, recordErr := conn.Transact(ctx, func(tx ports.Transaction) {
+			recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+				UserId:       *assertion.UserId,
+				Type:         valueobjects.SecurityEventLoginRejected,
+				ClientId:     &session.ClientId,
+				CredentialId: assertion.CredentialId,
+				Reason:       reason,
+				CreatedAt:    now,
+			})
+		})
+		if recordErr != nil {
+			log.Printf("login service: recording a rejected passkey: %v", recordErr)
+		}
+	}
+	return credential, err
 }
 
 func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConnection, session *entities.AuthorizationSession) (*entities.User, error) {

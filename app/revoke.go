@@ -1,11 +1,13 @@
 package app
 
 import (
+	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"context"
 	"crypto/sha256"
 	"errors"
+	"time"
 )
 
 var (
@@ -20,11 +22,13 @@ type RevokeParams struct {
 }
 
 type RevokeService struct {
-	dbClient ports.DbClient
+	dbClient     ports.DbClient
+	random       ports.Random
+	timeProvider ports.TimeProvider
 }
 
-func NewRevokeService(dbClient ports.DbClient) *RevokeService {
-	return &RevokeService{dbClient}
+func NewRevokeService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider) *RevokeService {
+	return &RevokeService{dbClient, random, timeProvider}
 }
 
 func (s *RevokeService) Revoke(ctx context.Context, p RevokeParams) error {
@@ -49,8 +53,26 @@ func (s *RevokeService) Revoke(ctx context.Context, p RevokeParams) error {
 		if session == nil || session.ClientId != client.Id {
 			return nil
 		}
+		return revokeUserSession(ctx, conn, s.random, session.Id, valueobjects.SecurityEventSessionRevoked, s.timeProvider.Now())
+	})
+}
+
+// revokeUserSession records the event only if it deletes the session, so repeated requests don't add more events.
+func revokeUserSession(ctx context.Context, conn ports.DbConnection, random ports.Random, id valueobjects.UserSessionId, eventType valueobjects.SecurityEventType, now time.Time) error {
+	return retryTransaction(func() error {
+		session, err := conn.UserSession().GetById(ctx, id)
+		if session == nil || err != nil {
+			return err
+		}
 		_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 			tx.UserSession().Delete(session.Id)
+			recordSecurityEvent(ctx, tx, random, entities.SecurityEvent{
+				UserId:       session.UserId,
+				Type:         eventType,
+				ClientId:     &session.ClientId,
+				CredentialId: session.CredentialId,
+				CreatedAt:    now,
+			})
 		})
 		return err
 	})

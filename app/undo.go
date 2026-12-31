@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"bruger/utils"
@@ -53,6 +54,11 @@ func (s *UndoService) Undo(ctx context.Context, code valueobjects.RandomToken) e
 				tx.AccountUndo().DeleteNewer(undo.UserId, undo.CreatedAt)
 				tx.Credential().DeleteByUser(undo.UserId)
 				tx.EmailChange().DeleteByUser(undo.UserId)
+				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+					UserId:    undo.UserId,
+					Type:      valueobjects.SecurityEventAccountChangesUndone,
+					CreatedAt: now,
+				})
 				if utils.NormalizeEmail(user.Email) != utils.NormalizeEmail(undo.Email) {
 					tx.OutboxEvent().SendEmail(s.random.GenerateId(), &ports.SendEmailOutboxEventData{
 						Message: s.emails.changesUndone(user.Email, now),

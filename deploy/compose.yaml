@@ -89,7 +89,7 @@ services:
       start_period: 60s
       start_interval: 2s
     depends_on:
-      seed:
+      partitions:
         condition: service_completed_successfully
       init:
         condition: service_completed_successfully
@@ -138,10 +138,24 @@ services:
     environment:
       DATABASE_URL: *database-url
 
+  partitions:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: partitions
+    container_name: bruger-partitions
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: *database-url
+
   ofelia:
     image: mcuadros/ofelia:0.3.23@sha256:75c3a3d7ddeb99bc1545a4955155019f0444f6e6d6f812f4e3304bfae8e67304
     depends_on:
       cleanup:
+        condition: service_completed_successfully
+      partitions:
         condition: service_completed_successfully
     volumes:
       - ./ofelia.ini:/etc/ofelia/config.ini:ro

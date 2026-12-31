@@ -106,6 +106,19 @@ CREATE TABLE account_undo (
     expires_at TIMESTAMPTZ NOT NULL
 );
 
+-- cmd/partitions creates and drops its monthly partitions
+CREATE TABLE security_event (
+    user_id BYTEA NOT NULL REFERENCES "user" (id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL,
+    id BYTEA NOT NULL CHECK (octet_length(id) = 12),
+    type TEXT NOT NULL,
+    client_id BYTEA REFERENCES client (id) ON DELETE SET NULL,
+    credential_id BYTEA,
+    encrypted_data BYTEA NOT NULL,
+    encrypted_dek BYTEA NOT NULL,
+    PRIMARY KEY ((user_id) HASH, created_at DESC, id DESC)
+) PARTITION BY RANGE (created_at);
+
 CREATE TABLE outbox_event (
     id BYTEA PRIMARY KEY CHECK (octet_length(id) = 12),
     type TEXT NOT NULL,

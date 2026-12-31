@@ -30,6 +30,12 @@ var (
 	ErrPasskeyAlreadyExists              = errors.New("passkey: credential already exists")
 )
 
+const (
+	rejectedForSignature         = "invalid_signature"
+	rejectedForSignCount         = "sign_count_not_increased"
+	rejectedForBackupEligibility = "backup_eligibility_changed"
+)
+
 type PasskeyAssertion struct {
 	CredentialId      []byte
 	ClientDataJson    []byte
@@ -88,6 +94,20 @@ func (v *PasskeyVerifier) verifyAssertion(ctx context.Context, conn ports.DbConn
 		return nil, fmt.Errorf("%w: %w", ErrPasskeyRejected, err)
 	}
 	return credential, nil
+}
+
+// passkeyRejectionReason is empty unless err is a failed assertion of a passkey that exists.
+func passkeyRejectionReason(err error) string {
+	switch {
+	case errors.Is(err, ErrPasskeyInvalidSignature):
+		return rejectedForSignature
+	case errors.Is(err, entities.ErrCredentialSignCountNotIncreased):
+		return rejectedForSignCount
+	case errors.Is(err, entities.ErrCredentialBackupEligibilityChanged):
+		return rejectedForBackupEligibility
+	default:
+		return ""
+	}
 }
 
 func (v *PasskeyVerifier) verifyRegistration(registration PasskeyRegistration, userId valueobjects.UserId, challenge valueobjects.Challenge, now time.Time) (*entities.Credential, error) {

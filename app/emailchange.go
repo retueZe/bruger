@@ -129,6 +129,11 @@ func (s *EmailChangeService) Confirm(ctx context.Context, sessionId *valueobject
 				tx.User().UpdateEmail(user.Id, change.NewEmail)
 				tx.EmailChange().Delete(change.HashedCode, now)
 				tx.AccountUndo().Create(undo)
+				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+					UserId:    user.Id,
+					Type:      valueobjects.SecurityEventEmailChanged,
+					CreatedAt: now,
+				})
 				tx.OutboxEvent().SendEmail(s.random.GenerateId(), &ports.SendEmailOutboxEventData{
 					Message: emailMessage,
 				}, now)

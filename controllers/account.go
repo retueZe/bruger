@@ -203,6 +203,8 @@ func (c *AccountController) accountProps(account *app.Account) (pages.AccountPro
 		AcceptedPasskeys: string(acceptedJson),
 		Passkeys:         make([]pages.AccountPasskeyProps, len(account.Credentials)),
 		SignIns:          make([]pages.AccountSignInProps, len(account.SignIns)),
+		Events:           make([]pages.AccountEventProps, len(account.Events)),
+		EventsFailed:     account.EventsFailed,
 	}
 	if account.PendingChange != nil {
 		props.NewEmail = account.PendingChange.NewEmail
@@ -227,7 +229,49 @@ func (c *AccountController) accountProps(account *app.Account) (pages.AccountPro
 			Passkey:    describePasskey(signIn.Credential),
 		}
 	}
+	for i, event := range account.Events {
+		props.Events[i] = describeEvent(event)
+	}
 	return props, nil
+}
+
+func describeEvent(event app.AccountEvent) pages.AccountEventProps {
+	clientName := event.ClientName
+	if clientName == "" {
+		clientName = "an app"
+	}
+	at := event.CreatedAt.UTC().Format(accountTimeFormat)
+	details := at + ", " + utils.BrowserName(event.UserAgent)
+	if event.Ip != "" {
+		details += ", " + event.Ip
+	}
+	props := pages.AccountEventProps{Details: details}
+	switch event.Type {
+	case valueobjects.SecurityEventAccountCreated:
+		props.Title = "Account created"
+	case valueobjects.SecurityEventAccountChangesUndone:
+		props.Title = "Changes undone"
+	case valueobjects.SecurityEventEmailChanged:
+		props.Title = "Email changed"
+	case valueobjects.SecurityEventPasskeyRegistered:
+		props.Title = "Passkey added"
+	case valueobjects.SecurityEventPasskeyDeleted:
+		props.Title = "Passkey removed"
+	case valueobjects.SecurityEventLoginSucceeded:
+		props.Title = "Signed in to " + clientName
+	case valueobjects.SecurityEventLoginRejected:
+		props.Title = "Rejected sign-in to " + clientName
+
+	// these requests come from the app's server, so its address and browser say nothing about the user
+	case valueobjects.SecurityEventSessionRevoked:
+		props = pages.AccountEventProps{Title: "Session ended in " + clientName, Details: at}
+	case valueobjects.SecurityEventTokenCodeReplayed:
+		props = pages.AccountEventProps{Title: "Session ended in " + clientName + ", because its sign-in code was used twice", Details: at}
+
+	default:
+		props.Title = "Other activity"
+	}
+	return props
 }
 
 func describePasskey(credential *entities.Credential) string {

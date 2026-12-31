@@ -94,7 +94,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 			return ErrTokenCodeNotFound
 		}
 		if code.IsRedeemed() {
-			return revokeUserSession(ctx, conn, *code.UserSessionId, ErrTokenCodeRedeemed)
+			return s.revokeReplayedCode(ctx, conn, code, now)
 		}
 		if code.IsExpired(now) {
 			return ErrTokenCodeExpired
@@ -132,6 +132,13 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				tx.AuthorizationCode().Redeem(hashedCode, session.Id, now)
 				tx.UserSession().Create(session)
+				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+					UserId:       user.Id,
+					Type:         valueobjects.SecurityEventSessionCreated,
+					ClientId:     &client.Id,
+					CredentialId: code.CredentialId,
+					CreatedAt:    now,
+				})
 			})
 			if err == nil {
 				tokens.RefreshToken = refreshToken
@@ -148,7 +155,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 				return ErrTokenCodeNotFound
 			}
 			if current.IsRedeemed() {
-				return revokeUserSession(ctx, conn, *current.UserSessionId, ErrTokenCodeRedeemed)
+				return s.revokeReplayedCode(ctx, conn, current, now)
 			}
 		}
 		return ports.ErrTransactionOutOfRetries
@@ -189,7 +196,7 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 			return err
 		}
 		if user == nil {
-			return revokeUserSession(ctx, conn, session.Id, ErrTokenUserNotFound)
+			return ErrTokenUserNotFound
 		}
 
 		tokens, err = s.sign(ctx, client, user, "", session.AuthenticatedAt, now)
@@ -216,14 +223,11 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 	return tokens, nil
 }
 
-func revokeUserSession(ctx context.Context, conn ports.DbConnection, id valueobjects.UserSessionId, cause error) error {
-	_, err := conn.Transact(ctx, func(tx ports.Transaction) {
-		tx.UserSession().Delete(id)
-	})
-	if err != nil {
+func (s *TokenService) revokeReplayedCode(ctx context.Context, conn ports.DbConnection, code *entities.AuthorizationCode, now time.Time) error {
+	if err := revokeUserSession(ctx, conn, s.random, *code.UserSessionId, valueobjects.SecurityEventTokenCodeReplayed, now); err != nil {
 		return err
 	}
-	return cause
+	return ErrTokenCodeRedeemed
 }
 
 type jwtHeader struct {

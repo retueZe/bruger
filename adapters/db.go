@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math"
 	"net/mail"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -115,6 +116,14 @@ func (c *ysqlConnection) EmailChange() ports.EmailChangeReadRepository {
 
 func (c *ysqlConnection) AccountUndo() ports.AccountUndoReadRepository {
 	return accountUndoReadRepository{c}
+}
+
+func (c *ysqlConnection) SecurityEvent() ports.SecurityEventReadRepository {
+	return securityEventReadRepository{c}
+}
+
+func (c *ysqlConnection) SecurityEventPartition() ports.SecurityEventPartitionRepository {
+	return securityEventPartitionRepository{c}
 }
 
 func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
@@ -319,6 +328,10 @@ func (t *ysqlTransaction) EmailChange() ports.EmailChangeWriteRepository {
 
 func (t *ysqlTransaction) AccountUndo() ports.AccountUndoWriteRepository {
 	return accountUndoWriteRepository{t}
+}
+
+func (t *ysqlTransaction) SecurityEvent() ports.SecurityEventWriteRepository {
+	return securityEventWriteRepository{t}
 }
 
 func (t *ysqlTransaction) OutboxEvent() ports.OutboxEventWriteRepository {
@@ -590,15 +603,23 @@ type userSessionReadRepository struct {
 }
 
 func (r userSessionReadRepository) Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error) {
-	sessions, err := r.list(ctx, selectUserSession+` WHERE hashed_refresh_token = $1`, hashedRefreshToken[:])
-	if len(sessions) == 0 || err != nil {
-		return nil, err
-	}
-	return &sessions[0], nil
+	return r.get(ctx, selectUserSession+` WHERE hashed_refresh_token = $1`, hashedRefreshToken[:])
+}
+
+func (r userSessionReadRepository) GetById(ctx context.Context, id valueobjects.UserSessionId) (*entities.UserSession, error) {
+	return r.get(ctx, selectUserSession+` WHERE id = $1`, id[:])
 }
 
 func (r userSessionReadRepository) ListLatestByUser(ctx context.Context, userId valueobjects.UserId, limit int, now time.Time) ([]entities.UserSession, error) {
 	return r.list(ctx, selectUserSession+` WHERE user_id = $1 AND expires_at >= $2 ORDER BY authenticated_at DESC, id LIMIT $3`, userId[:], now, limit)
+}
+
+func (r userSessionReadRepository) get(ctx context.Context, sql string, args ...any) (*entities.UserSession, error) {
+	sessions, err := r.list(ctx, sql, args...)
+	if len(sessions) == 0 || err != nil {
+		return nil, err
+	}
+	return &sessions[0], nil
 }
 
 func (r userSessionReadRepository) list(ctx context.Context, sql string, args ...any) ([]entities.UserSession, error) {
@@ -651,8 +672,9 @@ func (r userSessionWriteRepository) Extend(id valueobjects.UserSessionId, oldHas
 
 func (r userSessionWriteRepository) Delete(id valueobjects.UserSessionId) {
 	r.t.add(statement{
-		sql:  `DELETE FROM user_session WHERE id = $1`,
-		args: []any{id[:]},
+		sql:        `DELETE FROM user_session WHERE id = $1`,
+		args:       []any{id[:]},
+		mustAffect: true,
 	})
 }
 
@@ -1244,6 +1266,131 @@ func (r accountUndoWriteRepository) DeleteExpired(before time.Time, limit int) {
 	})
 }
 
+type securityEventData struct {
+	Ip        string `json:"ip,omitempty"`
+	UserAgent string `json:"user_agent,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+func securityEventAad(id valueobjects.RandomId) []byte {
+	return associatedData("security_event", "encrypted_data", id[:])
+}
+
+type securityEventReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r securityEventReadRepository) ListLatestByUser(ctx context.Context, userId valueobjects.UserId, exceptType valueobjects.SecurityEventType, limit int, since time.Time) ([]entities.SecurityEvent, error) {
+	rows, err := r.c.conn.Query(ctx,
+		`SELECT id, type, client_id, credential_id, encrypted_data, encrypted_dek, created_at FROM security_event WHERE user_id = $1 AND created_at > $2 AND type <> $3 ORDER BY created_at DESC, id DESC LIMIT $4`,
+		userId[:], since, exceptType, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	var envs []envelope
+	events, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (entities.SecurityEvent, error) {
+		var (
+			id, clientId []byte
+			env          envelope
+		)
+		event := entities.SecurityEvent{UserId: userId}
+		if err := row.Scan(&id, &event.Type, &clientId, &event.CredentialId, &env.encryptedData, &env.encryptedDek, &event.CreatedAt); err != nil {
+			return event, err
+		}
+		envs = append(envs, env)
+		var err error
+		if event.ClientId, err = optionalClientId(clientId); err != nil {
+			return event, err
+		}
+		return event, copyExact(event.Id[:], id)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i := range events {
+		var data securityEventData
+		if err := openEnvelope(ctx, r.c.kms, securityEventAad(events[i].Id), envs[i], &data); err != nil {
+			return nil, err
+		}
+		events[i].Ip = data.Ip
+		events[i].UserAgent = data.UserAgent
+		events[i].Reason = data.Reason
+	}
+	return events, nil
+}
+
+type securityEventWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r securityEventWriteRepository) Create(item *entities.SecurityEvent) {
+	event := *item
+	clientId := clientIdBytes(event.ClientId)
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		env, err := sealEnvelope(ctx, r.t.kms, securityEventAad(event.Id), securityEventData{
+			Ip:        event.Ip,
+			UserAgent: event.UserAgent,
+			Reason:    event.Reason,
+		})
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql: `INSERT INTO security_event (user_id, created_at, id, type, client_id, credential_id, encrypted_data, encrypted_dek) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			args: []any{
+				event.UserId[:], event.CreatedAt, event.Id[:], string(event.Type), clientId, event.CredentialId,
+				env.encryptedData, env.encryptedDek,
+			},
+		}, nil
+	})
+}
+
+const (
+	securityEventPartitionPrefix = "security_event_"
+	securityEventPartitionMonth  = "2006_01"
+	partitionBoundFormat         = "2006-01-02 15:04:05Z07:00"
+)
+
+func securityEventPartitionName(month time.Time) string {
+	return securityEventPartitionPrefix + month.UTC().Format(securityEventPartitionMonth)
+}
+
+type securityEventPartitionRepository struct {
+	c *ysqlConnection
+}
+
+func (r securityEventPartitionRepository) ListMonths(ctx context.Context) ([]time.Time, error) {
+	rows, err := r.c.conn.Query(ctx, `SELECT p.relname FROM pg_inherits i JOIN pg_class p ON p.oid = i.inhrelid WHERE i.inhparent = 'security_event'::regclass ORDER BY p.relname`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (time.Time, error) {
+		var name string
+		if err := row.Scan(&name); err != nil {
+			return time.Time{}, err
+		}
+		return time.Parse(securityEventPartitionMonth, strings.TrimPrefix(name, securityEventPartitionPrefix))
+	})
+}
+
+// DDL can't take bind parameters. The names and bounds are safe, because they are only formatted dates.
+func (r securityEventPartitionRepository) Create(ctx context.Context, month time.Time) error {
+	month = month.UTC()
+	return r.exec(ctx, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s PARTITION OF security_event FOR VALUES FROM ('%s') TO ('%s')`,
+		securityEventPartitionName(month), month.Format(partitionBoundFormat), month.AddDate(0, 1, 0).Format(partitionBoundFormat),
+	))
+}
+
+func (r securityEventPartitionRepository) Drop(ctx context.Context, month time.Time) error {
+	return r.exec(ctx, `DROP TABLE IF EXISTS `+securityEventPartitionName(month))
+}
+
+func (r securityEventPartitionRepository) exec(ctx context.Context, sql string) error {
+	_, err := r.c.conn.Exec(ctx, sql)
+	return transactionError(err)
+}
+
 const outboxEventTypeSendEmail = "send_email"
 
 type sendEmailData struct {
@@ -1382,6 +1529,17 @@ func copyExact(dst, src []byte) error {
 	return nil
 }
 
+func optionalClientId(src []byte) (*valueobjects.ClientId, error) {
+	if src == nil {
+		return nil, nil
+	}
+	var id valueobjects.ClientId
+	if err := copyExact(id[:], src); err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
 func optionalUserId(src []byte) (*valueobjects.UserId, error) {
 	if src == nil {
 		return nil, nil
@@ -1413,6 +1571,14 @@ func optionalSha256Hash(src []byte) (*valueobjects.Sha256Hash, error) {
 		return nil, err
 	}
 	return &hash, nil
+}
+
+func clientIdBytes(id *valueobjects.ClientId) []byte {
+	if id == nil {
+		return nil
+	}
+	value := *id
+	return value[:]
 }
 
 func userIdBytes(id *valueobjects.UserId) []byte {

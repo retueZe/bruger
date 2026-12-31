@@ -9,11 +9,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"log"
 	"slices"
 	"time"
 )
 
-const maxListedSignIns = 50
+const (
+	maxListedSignIns = 50
+	maxListedEvents  = 20
+)
 
 var (
 	ErrAccountCodeNotFound         = errors.New("account service: authorization code not found")
@@ -31,6 +35,8 @@ type Account struct {
 	CredentialId  []byte
 	Credentials   []entities.Credential
 	SignIns       []AccountSignIn
+	Events        []AccountEvent
+	EventsFailed  bool
 	PendingChange *entities.EmailChange
 	LoadedAt      time.Time
 }
@@ -47,6 +53,11 @@ type AccountSignIn struct {
 	ClientName      string
 	AuthenticatedAt time.Time
 	Credential      *entities.Credential
+}
+
+type AccountEvent struct {
+	entities.SecurityEvent
+	ClientName string
 }
 
 type AddPasskeyParams struct {
@@ -142,9 +153,15 @@ func (s *AccountService) Get(ctx context.Context, sessionId valueobjects.Account
 		if err != nil {
 			return err
 		}
-		signIns, err := listSignIns(ctx, conn, user.Id, credentials, now)
+		clients := clientCache{conn, map[valueobjects.ClientId]*entities.Client{}}
+		signIns, err := listSignIns(ctx, conn, clients, user.Id, credentials, now)
 		if err != nil {
 			return err
+		}
+		// users remove stolen passkeys on this page, so it has to work without the events too
+		events, eventsErr := listEvents(ctx, conn, clients, user.Id, now)
+		if eventsErr != nil {
+			log.Printf("account service: listing security events: %v", eventsErr)
 		}
 		change, err := conn.EmailChange().GetByUser(ctx, user.Id)
 		if err != nil {
@@ -159,6 +176,8 @@ func (s *AccountService) Get(ctx context.Context, sessionId valueobjects.Account
 			CredentialId:  session.CredentialId,
 			Credentials:   credentials,
 			SignIns:       signIns,
+			Events:        events,
+			EventsFailed:  eventsErr != nil,
 			PendingChange: change,
 			LoadedAt:      now,
 		}
@@ -193,6 +212,12 @@ func (s *AccountService) AddPasskey(ctx context.Context, params AddPasskeyParams
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
 				confirmed.record(tx, s.random.GenerateChallenge(), now)
 				tx.Credential().Create(credential)
+				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+					UserId:       confirmed.user.Id,
+					Type:         valueobjects.SecurityEventPasskeyRegistered,
+					CredentialId: credential.Id,
+					CreatedAt:    now,
+				})
 				tx.OutboxEvent().SendEmail(s.random.GenerateId(), &ports.SendEmailOutboxEventData{
 					Message: emailMessage,
 				}, now)
@@ -248,6 +273,12 @@ func (s *AccountService) RemovePasskey(ctx context.Context, params RemovePasskey
 				if undo != nil {
 					tx.AccountUndo().Create(undo)
 				}
+				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
+					UserId:       confirmed.user.Id,
+					Type:         valueobjects.SecurityEventPasskeyDeleted,
+					CredentialId: removed.Id,
+					CreatedAt:    now,
+				})
 				tx.OutboxEvent().SendEmail(s.random.GenerateId(), &ports.SendEmailOutboxEventData{
 					Message: emailMessage,
 				}, now)
@@ -298,20 +329,16 @@ func getAccountSession(ctx context.Context, conn ports.DbConnection, sessionId v
 	return session, user, nil
 }
 
-func listSignIns(ctx context.Context, conn ports.DbConnection, userId valueobjects.UserId, credentials []entities.Credential, now time.Time) ([]AccountSignIn, error) {
+func listSignIns(ctx context.Context, conn ports.DbConnection, clients clientCache, userId valueobjects.UserId, credentials []entities.Credential, now time.Time) ([]AccountSignIn, error) {
 	sessions, err := conn.UserSession().ListLatestByUser(ctx, userId, maxListedSignIns, now)
 	if err != nil {
 		return nil, err
 	}
-	clients := map[valueobjects.ClientId]*entities.Client{}
 	signIns := make([]AccountSignIn, 0, len(sessions))
 	for _, session := range sessions {
-		client, ok := clients[session.ClientId]
-		if !ok {
-			if client, err = conn.Client().Get(ctx, session.ClientId); err != nil {
-				return nil, err
-			}
-			clients[session.ClientId] = client
+		client, err := clients.get(ctx, session.ClientId)
+		if err != nil {
+			return nil, err
 		}
 		credential := findCredential(credentials, session.CredentialId)
 		if client == nil || credential == nil {
@@ -320,6 +347,45 @@ func listSignIns(ctx context.Context, conn ports.DbConnection, userId valueobjec
 		signIns = append(signIns, AccountSignIn{client.Name, session.AuthenticatedAt, credential})
 	}
 	return signIns, nil
+}
+
+func listEvents(ctx context.Context, conn ports.DbConnection, clients clientCache, userId valueobjects.UserId, now time.Time) ([]AccountEvent, error) {
+	// a new session is left out, because it only repeats the sign-in before it
+	events, err := conn.SecurityEvent().ListLatestByUser(ctx, userId, valueobjects.SecurityEventSessionCreated, maxListedEvents, now.Add(-SecurityEventRetention))
+	if err != nil {
+		return nil, err
+	}
+	accountEvents := make([]AccountEvent, len(events))
+	for i, event := range events {
+		accountEvents[i].SecurityEvent = event
+		if event.ClientId == nil {
+			continue
+		}
+		client, err := clients.get(ctx, *event.ClientId)
+		if err != nil {
+			return nil, err
+		}
+		if client != nil {
+			accountEvents[i].ClientName = client.Name
+		}
+	}
+	return accountEvents, nil
+}
+
+type clientCache struct {
+	conn    ports.DbConnection
+	clients map[valueobjects.ClientId]*entities.Client
+}
+
+func (c clientCache) get(ctx context.Context, id valueobjects.ClientId) (*entities.Client, error) {
+	if client, ok := c.clients[id]; ok {
+		return client, nil
+	}
+	client, err := c.conn.Client().Get(ctx, id)
+	if err == nil {
+		c.clients[id] = client
+	}
+	return client, err
 }
 
 func findCredential(credentials []entities.Credential, id []byte) *entities.Credential {

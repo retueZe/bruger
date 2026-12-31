@@ -27,6 +27,8 @@ type DbConnection interface {
 	AccountSession() AccountSessionReadRepository
 	EmailChange() EmailChangeReadRepository
 	AccountUndo() AccountUndoReadRepository
+	SecurityEvent() SecurityEventReadRepository
+	SecurityEventPartition() SecurityEventPartitionRepository
 	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
 	TransactOutboxEvents(ctx context.Context, limit int, shouldListDead bool, now time.Time, cb func(ctx context.Context, items []entities.OutboxEvent, tx Transaction)) (int64, error)
 }
@@ -45,6 +47,7 @@ type CredentialReadRepository interface {
 }
 type UserSessionReadRepository interface {
 	Get(ctx context.Context, hashedRefreshToken valueobjects.Sha256Hash) (*entities.UserSession, error)
+	GetById(ctx context.Context, id valueobjects.UserSessionId) (*entities.UserSession, error)
 	ListLatestByUser(ctx context.Context, userId valueobjects.UserId, limit int, now time.Time) ([]entities.UserSession, error)
 }
 type AuthorizationCodeReadRepository interface {
@@ -68,6 +71,16 @@ type AccountUndoReadRepository interface {
 	Get(ctx context.Context, hashedCode valueobjects.Sha256Hash) (*entities.AccountUndo, error)
 	IsEmailReserved(ctx context.Context, email string, exceptUserId *valueobjects.UserId, now time.Time) (bool, error)
 }
+type SecurityEventReadRepository interface {
+	ListLatestByUser(ctx context.Context, userId valueobjects.UserId, exceptType valueobjects.SecurityEventType, limit int, since time.Time) ([]entities.SecurityEvent, error)
+}
+
+// SecurityEventPartitionRepository identifies a partition by the first moment of its month in UTC.
+type SecurityEventPartitionRepository interface {
+	ListMonths(ctx context.Context) ([]time.Time, error)
+	Create(ctx context.Context, month time.Time) error
+	Drop(ctx context.Context, month time.Time) error
+}
 
 type Transaction interface {
 	User() UserWriteRepository
@@ -79,6 +92,7 @@ type Transaction interface {
 	AccountSession() AccountSessionWriteRepository
 	EmailChange() EmailChangeWriteRepository
 	AccountUndo() AccountUndoWriteRepository
+	SecurityEvent() SecurityEventWriteRepository
 	OutboxEvent() OutboxEventWriteRepository
 }
 type UserWriteRepository interface {
@@ -136,6 +150,9 @@ type AccountUndoWriteRepository interface {
 	Delete(hashedCode valueobjects.Sha256Hash, now time.Time)
 	DeleteNewer(userId valueobjects.UserId, than time.Time)
 	DeleteExpired(before time.Time, limit int)
+}
+type SecurityEventWriteRepository interface {
+	Create(item *entities.SecurityEvent)
 }
 type InvalidOutboxEventData struct {
 	Error error

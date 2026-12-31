@@ -353,6 +353,9 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 	if err := checkAccountClient(ctx, s, dbClient); err != nil {
 		return nil, fmt.Errorf("checking the account page client: %w", err)
 	}
+	if err := app.NewPartitionService(dbClient, timeProvider).CheckCurrentMonth(ctx); err != nil {
+		return nil, fmt.Errorf("checking security event partitions: %w", err)
+	}
 
 	tokenSigner, err := adapters.NewAwsKmsTokenSigner(ctx, kmsApi, s.tokenSigningKeys, s.tokenActiveKeyId, s.tokenSigningAlgorithm)
 	if err != nil {
@@ -415,7 +418,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 		RefreshTokenIdle: 30 * 24 * time.Hour,
 		SessionMax:       90 * 24 * time.Hour,
 	})
-	revokeService := app.NewRevokeService(deps.dbClient)
+	revokeService := app.NewRevokeService(deps.dbClient, deps.random, deps.timeProvider)
 	userinfoService := app.NewUserinfoService(deps.dbClient, deps.timeProvider, deps.tokenSigner, s.origin)
 	accountService := app.NewAccountService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, emailComposer, s.accountClientId, time.Hour, accountUndoTtl)
 	emailChangeService := app.NewEmailChangeService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, verificationLimiter, emailComposer, time.Hour, accountUndoTtl)
@@ -457,5 +460,5 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	handleSameOrigin("POST /account/passkeys/remove", accountController.RemovePasskey)
 	handleSameOrigin("POST /account/email", emailChangeController.Request)
 	handleSameOrigin("POST /account/undo", undoController.Post)
-	return mux
+	return controllers.WithRequestInfo(mux)
 }
