@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	accountDateFormat = "2 January 2006"
-	accountTimeFormat = "2 January 2006 at 15:04 UTC"
+	accountDateFormat = "2 Jan 2006"
+	accountTimeFormat = "2 Jan 2006 at 15:04 UTC"
+	eventTimeFormat   = "2 Jan, 15:04"
 
 	signInAgainLabel              = "Sign in"
 	signInFailedMessage           = "This sign-in has expired or was already used."
@@ -240,12 +241,13 @@ func describeEvent(event app.AccountEvent) pages.AccountEventProps {
 	if clientName == "" {
 		clientName = "an app"
 	}
-	at := event.CreatedAt.UTC().Format(accountTimeFormat)
-	details := at + ", " + utils.BrowserName(event.UserAgent)
-	if event.Ip != "" {
-		details += ", " + event.Ip
+	props := pages.AccountEventProps{
+		At:     event.CreatedAt.UTC().Format(eventTimeFormat),
+		Device: utils.BrowserName(event.UserAgent),
 	}
-	props := pages.AccountEventProps{Details: details}
+	if event.Ip != "" {
+		props.Device += ", " + event.Ip
+	}
 	switch event.Type {
 	case valueobjects.SecurityEventAccountCreated:
 		props.Title = "Account created"
@@ -261,12 +263,15 @@ func describeEvent(event app.AccountEvent) pages.AccountEventProps {
 		props.Title = "Signed in to " + clientName
 	case valueobjects.SecurityEventLoginRejected:
 		props.Title = "Rejected sign-in to " + clientName
+		props.IsRejected = true
 
 	// these requests come from the app's server, so its address and browser say nothing about the user
 	case valueobjects.SecurityEventSessionRevoked:
-		props = pages.AccountEventProps{Title: "Session ended in " + clientName, Details: at}
+		props.Title = "Session ended in " + clientName
+		props.Device = ""
 	case valueobjects.SecurityEventTokenCodeReplayed:
-		props = pages.AccountEventProps{Title: "Session ended in " + clientName + ", because its sign-in code was used twice", Details: at}
+		props.Title = "Session ended in " + clientName + ", because its sign-in code was used twice"
+		props.Device = ""
 
 	default:
 		props.Title = "Other activity"

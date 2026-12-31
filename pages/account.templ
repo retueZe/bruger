@@ -39,8 +39,10 @@ type AccountSignInProps struct {
 }
 
 type AccountEventProps struct {
-	Title   string
-	Details string
+	Title      string
+	At         string
+	Device     string
+	IsRejected bool
 }
 
 type AccountMessageProps struct {
@@ -52,34 +54,45 @@ type AccountMessageProps struct {
 	CanSignOut  bool
 }
 
+// the newest sign-ins and events are always visible, the others have to be opened
+const visibleItemCount = 5
+
 templ Account(props AccountProps) {
 	@layouts.DefaultLayout(props.Brand, "Your account", "account") {
 		<div hidden data-accepted-passkeys={ props.AcceptedPasskeys }></div>
-		<h1>Your account</h1>
-		<section>
-			<h2>Email</h2>
-			<p class="account-email">{ props.Email }</p>
+		<header class="account-header">
+			<h1>Your account</h1>
+			@signOutForm()
+		</header>
+		@accountSection("Email") {
+			<details>
+				<summary class="account-row">
+					<span class="account-email">{ props.Email }</span>
+					<span class="button button-secondary">Change email</span>
+				</summary>
+				@components.PasskeyForm(confirmProps(props, "/account/email", "Send link", "")) {
+					<label for="email">New email</label>
+					<input id="email" name="email" type="email" autocomplete="email" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required/>
+				}
+			</details>
 			if props.NewEmail != "" {
 				<p class="notice" role="status">We sent a link to <strong>{ props.NewEmail }</strong>. Open it in this browser to confirm the change.</p>
 			}
-			@components.PasskeyForm(confirmProps(props, "/account/email", "Change email", "")) {
-				<label for="email">New email</label>
-				<input id="email" name="email" type="email" autocomplete="email" maxlength={ strconv.Itoa(utils.MaxEmailLength) } required/>
-			}
-		</section>
-		<section>
-			<h2>Passkeys</h2>
+		}
+		@accountSection("Passkeys") {
 			<ul class="account-list">
 				for _, passkey := range props.Passkeys {
-					<li>
-						<strong>{ passkey.Name }</strong>
-						if passkey.IsCurrent {
-							<span class="tag">Used to sign in here</span>
-						}
-						<p class="muted">Added { passkey.AddedAt }, last used { passkey.LastUsedAt }</p>
-						if passkey.RestrictedUntil != "" {
-							<p class="muted">New until { passkey.RestrictedUntil }. Until then, it can't remove other passkeys or change the email.</p>
-						}
+					<li class="account-row">
+						<div class="account-passkey">
+							<strong>{ passkey.Name }</strong>
+							if passkey.IsCurrent {
+								<span class="tag">Used to sign in here</span>
+							}
+							<p class="muted">Added { passkey.AddedAt }, last used { passkey.LastUsedAt }</p>
+							if passkey.RestrictedUntil != "" {
+								<p class="muted">New until { passkey.RestrictedUntil }. Until then, it can't remove other passkeys or change the email.</p>
+							}
+						</div>
 						if len(props.Passkeys) > 1 {
 							@components.PasskeyForm(confirmProps(props, "/account/passkeys/remove", "Remove", "Remove "+passkey.Name+" added "+passkey.AddedAt)) {
 								<input type="hidden" name="passkey" value={ passkey.Id }/>
@@ -88,64 +101,95 @@ templ Account(props AccountProps) {
 					</li>
 				}
 			</ul>
-			if len(props.Passkeys) > 1 {
-				<p class="muted">Removing a passkey doesn't sign you out of apps. An app may keep you signed in until its own session ends.</p>
-			} else {
-				<p class="muted">You can't remove your only passkey. Add another one first.</p>
-			}
-			@components.PasskeyForm(components.PasskeyProps{
-				Ceremony:           components.PasskeyCeremonyAdd,
-				Action:             "/account/passkeys",
-				ButtonKind:         "secondary",
-				Label:              "Add a passkey",
-				RpId:               props.RpId,
-				Challenge:          props.Challenge,
-				UserId:             props.UserId,
-				UserName:           props.Email,
-				Algorithms:         props.Algorithms,
-				AllowCredentials:   props.CredentialIds,
-				ExcludeCredentials: props.CredentialIds,
-				RpName:             props.Brand,
-			})
-			<p class="muted form-hint">You'll confirm with a passkey you already have, then create the new one.</p>
-		</section>
-		<section>
-			<h2>Apps</h2>
+			<div class="account-row">
+				@components.PasskeyForm(components.PasskeyProps{
+					Ceremony:           components.PasskeyCeremonyAdd,
+					Action:             "/account/passkeys",
+					ButtonKind:         "secondary",
+					Label:              "Add a passkey",
+					RpId:               props.RpId,
+					Challenge:          props.Challenge,
+					UserId:             props.UserId,
+					UserName:           props.Email,
+					Algorithms:         props.Algorithms,
+					AllowCredentials:   props.CredentialIds,
+					ExcludeCredentials: props.CredentialIds,
+					RpName:             props.Brand,
+				})
+				if len(props.Passkeys) > 1 {
+					<p class="muted account-hint">Removing a passkey doesn't sign you out of apps. To add one, you'll first confirm with a passkey you already have.</p>
+				} else {
+					<p class="muted account-hint">You can't remove your only passkey. To add another one, you'll first confirm with this one.</p>
+				}
+			</div>
+		}
+		@accountSection("Apps") {
 			if len(props.SignIns) == 0 {
 				<p class="muted">You haven't signed in to any apps recently.</p>
 			} else {
-				<p class="muted">Your latest sign-ins to apps, and the passkeys you used.</p>
-				<ul class="account-list">
-					for _, signIn := range props.SignIns {
-						<li>
-							<strong>{ signIn.ClientName }</strong>
-							<p class="muted">{ signIn.At } with { signIn.Passkey }</p>
-						</li>
-					}
-				</ul>
+				@signInList(props.SignIns[:min(len(props.SignIns), visibleItemCount)])
 			}
-		</section>
-		if props.EventsFailed {
-			<section>
-				<h2>Recent activity</h2>
-				<p class="muted">We can't show your recent activity right now. Try again in a few minutes.</p>
-			</section>
-		} else if len(props.Events) > 0 {
-			<section>
-				<h2>Recent activity</h2>
-				<p class="muted">Your latest activity from the last 90 days. If you don't recognize something, remove the passkeys you don't know.</p>
-				<ul class="account-list">
-					for _, event := range props.Events {
-						<li>
-							<strong>{ event.Title }</strong>
-							<p class="muted">{ event.Details }</p>
-						</li>
-					}
-				</ul>
-			</section>
+			if len(props.SignIns) > visibleItemCount {
+				@olderItems(len(props.SignIns) - visibleItemCount) {
+					@signInList(props.SignIns[visibleItemCount:])
+				}
+			}
 		}
-		@signOutForm()
+		if props.EventsFailed {
+			@accountSection("Recent activity") {
+				<p class="muted">We can't show your recent activity right now. Try again in a few minutes.</p>
+			}
+		} else if len(props.Events) > 0 {
+			@accountSection("Recent activity") {
+				<p class="muted">If you don't recognize something, remove the passkeys you don't know. Times are in UTC.</p>
+				@eventList(props.Events[:min(len(props.Events), visibleItemCount)])
+				if len(props.Events) > visibleItemCount {
+					@olderItems(len(props.Events) - visibleItemCount) {
+						@eventList(props.Events[visibleItemCount:])
+					}
+				}
+			}
+		}
 	}
+}
+
+templ accountSection(title string) {
+	<section class="account-section">
+		<h2>{ title }</h2>
+		<div>
+			{ children... }
+		</div>
+	</section>
+}
+
+templ signInList(signIns []AccountSignInProps) {
+	<ul class="account-list">
+		for _, signIn := range signIns {
+			<li class="account-sign-in">
+				<strong>{ signIn.ClientName }</strong>
+				<span class="muted">{ signIn.At } with { signIn.Passkey }</span>
+			</li>
+		}
+	</ul>
+}
+
+templ eventList(events []AccountEventProps) {
+	<ul class="account-list">
+		for _, event := range events {
+			<li class="account-event">
+				<span class="muted">{ event.At }</span>
+				<strong class={ templ.KV("account-event-rejected", event.IsRejected) }>{ event.Title }</strong>
+				<span class="muted">{ event.Device }</span>
+			</li>
+		}
+	</ul>
+}
+
+templ olderItems(count int) {
+	<details class="account-older">
+		<summary>Show { strconv.Itoa(count) } older</summary>
+		{ children... }
+	</details>
 }
 
 templ AccountMessage(props AccountMessageProps) {
