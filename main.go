@@ -39,8 +39,10 @@ import (
 )
 
 const (
-	emailBudgetBurst  = 50
-	emailBudgetRefill = 6 * time.Second
+	// for each instance: 30 emails a minute are 43,200 a day, and SES allows about 50,000 by default
+	emailBudgetBurst  = 300
+	emailBudgetRefill = 2 * time.Second
+
 	newPasskeyPeriod  = 72 * time.Hour
 	accountUndoTtl    = 7 * 24 * time.Hour
 	monitorInterval   = time.Minute
@@ -464,9 +466,9 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	emailChangeService := app.NewEmailChangeService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, verificationLimiter, emailComposer, time.Hour, accountUndoTtl)
 	undoService := app.NewUndoService(deps.dbClient, deps.random, deps.timeProvider, emailComposer)
 
-	authorizeController := controllers.NewAuthorizeController(authorizeService, deps.metrics, s.rpId, s.brandName)
+	authorizeController := controllers.NewAuthorizeController(authorizeService, deps.metrics, s.origin, s.rpId, s.brandName)
 	createController := controllers.NewCreateController(createService, s.rpId, s.brandName)
-	passkeyController := controllers.NewPasskeyController(loginService, deps.metrics, s.rpId)
+	passkeyController := controllers.NewPasskeyController(loginService, deps.metrics, s.origin, s.rpId)
 	emailController := controllers.NewEmailController(emailService)
 	tokenController := controllers.NewTokenController(tokenService, deps.metrics, s.brandName)
 	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
@@ -478,6 +480,7 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /authorize", authorizeController.Get)
+	mux.HandleFunc("POST /authorize", authorizeController.Get)
 	mux.HandleFunc("POST /email", emailController.Post)
 	mux.HandleFunc("GET /create", createController.Get)
 	mux.HandleFunc("POST /login", passkeyController.Post)

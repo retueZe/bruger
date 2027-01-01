@@ -25,11 +25,12 @@ const (
 type LoginController struct {
 	service   *app.LoginService
 	telemetry ports.Telemetry
+	issuer    string
 	rpId      string
 }
 
-func NewPasskeyController(service *app.LoginService, telemetry ports.Telemetry, rpId string) *LoginController {
-	return &LoginController{service, telemetry, rpId}
+func NewPasskeyController(service *app.LoginService, telemetry ports.Telemetry, issuer string, rpId string) *LoginController {
+	return &LoginController{service, telemetry, issuer, rpId}
 }
 
 func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +73,7 @@ func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
 		c.telemetry.LoginFinished(ports.LoginSucceeded)
 	}
 
-	query := url.Values{"code": {base64Url.EncodeToString(result.Code[:])}}
+	query := url.Values{"code": {base64Url.EncodeToString(result.Code[:])}, "iss": {c.issuer}}
 	if result.Session.State != "" {
 		query.Set("state", result.Session.State)
 	}

@@ -131,6 +131,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 			}
 			session.ExpiresAt = session.NextExpiresAt(now, s.lifetimes.RefreshTokenIdle, s.lifetimes.SessionMax)
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
+				tx.Credential().EnsureExists(code.CredentialId)
 				tx.AuthorizationCode().Redeem(hashedCode, session.Id, now)
 				tx.UserSession().Create(session)
 				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{

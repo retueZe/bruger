@@ -114,6 +114,7 @@ func (s *AccountService) SignIn(ctx context.Context, code valueobjects.RandomTok
 				return ErrAccountCodeVerifierMismatch
 			}
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
+				tx.Credential().EnsureExists(authorizationCode.CredentialId)
 				tx.AuthorizationCode().Delete(hashedCode, now)
 				tx.AccountSession().Create(&entities.AccountSession{
 					HashedId:               sha256.Sum256(sessionId[:]),

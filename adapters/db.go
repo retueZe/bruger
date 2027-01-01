@@ -227,36 +227,21 @@ type statement struct {
 
 type operation func(ctx context.Context) (statement, error)
 
+// commit doesn't send the statements as one batch, because then YugabyteDB can't retry the ones that had to wait for a locked row.
 func commit(ctx context.Context, tx pgx.Tx, stmts []statement) (int64, error) {
-	batch := &pgx.Batch{}
-	for _, s := range stmts {
-		batch.Queue(s.sql, s.args...)
-	}
-	results := tx.SendBatch(ctx, batch)
-	rowsAffected, err := checkResults(results, stmts)
-	if closeErr := results.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return 0, transactionError(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return 0, transactionError(err)
-	}
-	return rowsAffected, nil
-}
-
-func checkResults(results pgx.BatchResults, stmts []statement) (int64, error) {
 	var rowsAffected int64
 	for _, s := range stmts {
-		tag, err := results.Exec()
+		tag, err := tx.Exec(ctx, s.sql, s.args...)
 		if err != nil {
-			return 0, err
+			return 0, transactionError(err)
 		}
 		if s.mustAffect && tag.RowsAffected() == 0 {
 			return 0, ports.ErrTransactionFailed
 		}
 		rowsAffected += tag.RowsAffected()
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, transactionError(err)
 	}
 	return rowsAffected, nil
 }
@@ -560,6 +545,14 @@ func (r credentialReadRepository) ListIdsByUser(ctx context.Context, userId valu
 
 type credentialWriteRepository struct {
 	t *ysqlTransaction
+}
+
+func (r credentialWriteRepository) EnsureExists(id []byte) {
+	r.t.add(statement{
+		sql:        `SELECT 1 FROM credential WHERE id = $1 FOR KEY SHARE`,
+		args:       []any{id},
+		mustAffect: true,
+	})
 }
 
 func (r credentialWriteRepository) Create(item *entities.Credential) {

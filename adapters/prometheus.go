@@ -87,7 +87,7 @@ func NewPrometheusMetrics() *PrometheusMetrics {
 	}
 
 	// increase() misses the first event of a series that doesn't start at 0
-	for _, code := range []string{"invalid_request", "invalid_scope", "login_required", "server_error", "unsupported_response_type"} {
+	for _, code := range []string{"invalid_request", "invalid_scope", "login_required", "request_not_supported", "request_uri_not_supported", "server_error", "unsupported_response_type"} {
 		m.authorizeErrors.WithLabelValues(code)
 	}
 	for _, code := range []string{"invalid_client", "invalid_grant", "invalid_request", "server_error", "unsupported_grant_type"} {

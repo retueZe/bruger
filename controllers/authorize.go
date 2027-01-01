@@ -19,6 +19,9 @@ import (
 const (
 	maxStateLength = 512
 	maxNonceLength = 512
+
+	// grantedScope is the same for every client. Other requested scopes are ignored.
+	grantedScope = "openid email"
 )
 
 var base64Url = base64.RawURLEncoding.Strict()
@@ -26,12 +29,13 @@ var base64Url = base64.RawURLEncoding.Strict()
 type AuthorizeController struct {
 	service   *app.AuthorizeService
 	telemetry ports.Telemetry
+	issuer    string
 	rpId      string
 	brand     string
 }
 
-func NewAuthorizeController(service *app.AuthorizeService, telemetry ports.Telemetry, rpId string, brand string) *AuthorizeController {
-	return &AuthorizeController{service, telemetry, rpId, brand}
+func NewAuthorizeController(service *app.AuthorizeService, telemetry ports.Telemetry, issuer string, rpId string, brand string) *AuthorizeController {
+	return &AuthorizeController{service, telemetry, issuer, rpId, brand}
 }
 
 func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
@@ -42,13 +46,13 @@ func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		http.Error(w, "Invalid authorization request: the query string is malformed.", http.StatusBadRequest)
+	params, ok := readAuthorizeParams(w, r)
+	if !ok {
+		http.Error(w, "Invalid authorization request: the parameters are malformed.", http.StatusBadRequest)
 		return
 	}
 
-	prologueParams, err := parsePrologueParams(query)
+	prologueParams, err := parsePrologueParams(params)
 	if err != nil {
 		http.Error(w, "Invalid authorization request: "+err.Error()+".", http.StatusBadRequest)
 		return
@@ -68,12 +72,12 @@ func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 	}
 	redirectUri := client.RedirectUri
 
-	state, ok := single(query, "state")
+	state, ok := single(params, "state")
 	if !ok {
 		c.redirectError(w, r, redirectUri, "", newFailure(app.AuthorizeErrorInvalidRequest, "state is repeated"))
 		return
 	}
-	bodyParams, failure := parseBodyParams(query, client, state)
+	bodyParams, failure := parseBodyParams(params, client, state)
 	if failure != nil {
 		c.redirectError(w, r, redirectUri, state, failure)
 		return
@@ -92,6 +96,16 @@ func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 		RpId:       c.rpId,
 		Challenge:  base64Url.EncodeToString(challenge[:]),
 	}))
+}
+
+// readAuthorizeParams reads the body of a POST request, which OpenID Connect allows besides GET.
+func readAuthorizeParams(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
+	if r.Method == http.MethodPost {
+		ok := parseForm(w, r)
+		return r.PostForm, ok
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	return query, err == nil
 }
 
 func isNavigation(r *http.Request) bool {
@@ -131,6 +145,14 @@ func parsePrologueParams(q url.Values) (app.AuthorizePrologueParams, error) {
 func parseBodyParams(q url.Values, client *entities.Client, state string) (app.AuthorizeBodyParams, *authorizeFailure) {
 	if len(state) > maxStateLength {
 		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorInvalidRequest, "state is too long")
+	}
+
+	// the values inside a request object would override the other parameters, so it can't be ignored
+	if q.Get("request") != "" {
+		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorRequestNotSupported, "")
+	}
+	if q.Get("request_uri") != "" {
+		return app.AuthorizeBodyParams{}, newFailure(app.AuthorizeErrorRequestUriNotSupported, "")
 	}
 
 	responseType, ok := single(q, "response_type")
@@ -209,7 +231,7 @@ func newFailure(code error, description string) *authorizeFailure {
 }
 
 func (c *AuthorizeController) redirectError(w http.ResponseWriter, r *http.Request, redirectUri string, state string, f *authorizeFailure) {
-	query := url.Values{"error": {f.code.Error()}}
+	query := url.Values{"error": {f.code.Error()}, "iss": {c.issuer}}
 	if f.description != "" {
 		query.Set("error_description", f.description)
 	}
@@ -225,7 +247,7 @@ func (c *AuthorizeController) redirectError(w http.ResponseWriter, r *http.Reque
 	if !hasClientLeft(r) {
 		c.telemetry.AuthorizeRequestFailed(f.code.Error())
 	}
-	http.Redirect(w, r, location, http.StatusFound)
+	http.Redirect(w, r, location, http.StatusSeeOther)
 }
 
 func single(q url.Values, key string) (value string, ok bool) {

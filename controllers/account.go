@@ -84,7 +84,7 @@ func (c *AccountController) startSignIn(w http.ResponseWriter, r *http.Request) 
 		"client_id":             {base64Url.EncodeToString(c.clientId[:])},
 		"redirect_uri":          {c.redirectUri},
 		"response_type":         {"code"},
-		"scope":                 {"openid email"},
+		"scope":                 {grantedScope},
 		"code_challenge":        {base64Url.EncodeToString(codeChallenge[:])},
 		"code_challenge_method": {"S256"},
 	}

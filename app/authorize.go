@@ -20,6 +20,8 @@ var (
 	AuthorizeErrorUnsupportedResponseType = errors.New("unsupported_response_type")
 	AuthorizeErrorServerError             = errors.New("server_error")
 	AuthorizeErrorLoginRequired           = errors.New("login_required")
+	AuthorizeErrorRequestNotSupported     = errors.New("request_not_supported")
+	AuthorizeErrorRequestUriNotSupported  = errors.New("request_uri_not_supported")
 )
 
 type AuthorizePrologueParams struct {

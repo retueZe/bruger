@@ -110,6 +110,9 @@ type UserWriteRepository interface {
 	EnsureEmailUnchanged(id valueobjects.UserId, email string, since time.Time)
 }
 type CredentialWriteRepository interface {
+	// EnsureExists has to come before creating rows that refer to the credential.
+	// It waits for a removal in progress, while their foreign keys would fail.
+	EnsureExists(id []byte)
 	Create(item *entities.Credential)
 	RecordAssertion(item *entities.Credential)
 	DeleteUnlessLast(id []byte, userId valueobjects.UserId)

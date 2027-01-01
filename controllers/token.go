@@ -25,6 +25,7 @@ type tokenResponse struct {
 	ExpiresIn    int64  `json:"expires_in"`
 	RefreshToken string `json:"refresh_token"`
 	IdToken      string `json:"id_token"`
+	Scope        string `json:"scope"`
 }
 
 func (c *TokenController) Post(w http.ResponseWriter, r *http.Request) {
@@ -82,6 +83,7 @@ func (c *TokenController) Post(w http.ResponseWriter, r *http.Request) {
 		ExpiresIn:    int64(tokens.ExpiresIn.Seconds()),
 		RefreshToken: base64Url.EncodeToString(tokens.RefreshToken[:]),
 		IdToken:      tokens.IdToken,
+		Scope:        grantedScope,
 	})
 }
 
