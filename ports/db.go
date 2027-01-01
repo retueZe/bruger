@@ -29,6 +29,7 @@ type DbConnection interface {
 	AccountUndo() AccountUndoReadRepository
 	SecurityEvent() SecurityEventReadRepository
 	SecurityEventPartition() SecurityEventPartitionRepository
+	OutboxEvent() OutboxEventReadRepository
 	Transact(ctx context.Context, cb func(tx Transaction)) (int64, error)
 	TransactOutboxEvents(ctx context.Context, limit int, shouldListDead bool, now time.Time, cb func(ctx context.Context, items []entities.OutboxEvent, tx Transaction)) (int64, error)
 }
@@ -80,6 +81,12 @@ type SecurityEventPartitionRepository interface {
 	ListMonths(ctx context.Context) ([]time.Time, error)
 	Create(ctx context.Context, month time.Time) error
 	Drop(ctx context.Context, month time.Time) error
+}
+
+type OutboxEventReadRepository interface {
+	// GetOldestFiresAt returns nil if every event is dead.
+	GetOldestFiresAt(ctx context.Context) (*time.Time, error)
+	CountDead(ctx context.Context) (int64, error)
 }
 
 type Transaction interface {

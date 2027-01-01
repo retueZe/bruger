@@ -4,7 +4,7 @@ import (
 	"bruger/app"
 	"bruger/pages"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 )
 
@@ -57,7 +57,6 @@ func (c *UndoController) Post(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *UndoController) renderError(w http.ResponseWriter, r *http.Request, err error) {
-	log.Printf("undo: %v", err)
 	props := pages.AccountMessageProps{Brand: c.brand, Title: undoTitle, IsError: true}
 	switch {
 	case errors.Is(err, app.ErrUndoNotFound):
@@ -65,8 +64,9 @@ func (c *UndoController) renderError(w http.ResponseWriter, r *http.Request, err
 	case errors.Is(err, app.ErrUndoExpired):
 		props.Message = expiredUndoMessage
 	default:
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		renderAccountFailure(w, r, "undoing account changes", err)
 		return
 	}
+	slog.InfoContext(r.Context(), "undoing account changes was refused", "error", err)
 	render(w, r, http.StatusBadRequest, pages.AccountMessage(props))
 }

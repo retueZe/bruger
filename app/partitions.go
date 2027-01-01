@@ -63,11 +63,7 @@ func (s *PartitionService) Run(ctx context.Context) (PartitionResult, error) {
 		if err != nil {
 			return err
 		}
-		for _, month := range existing {
-			if month.After(now) {
-				result.FutureCount++
-			}
-		}
+		result.FutureCount = countFutureMonths(existing, now)
 		return checkMonths(existing, required)
 	})
 	return result, err
@@ -103,6 +99,16 @@ func checkMonths(existing []time.Time, required []time.Time) error {
 
 func containsMonth(months []time.Time, month time.Time) bool {
 	return slices.ContainsFunc(months, month.Equal)
+}
+
+func countFutureMonths(months []time.Time, now time.Time) int {
+	count := 0
+	for _, month := range months {
+		if month.After(now) {
+			count++
+		}
+	}
+	return count
 }
 
 func formatMonth(month time.Time) string {

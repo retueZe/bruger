@@ -3,10 +3,11 @@ package main
 import (
 	"bruger/adapters"
 	"bruger/app"
+	"bruger/utils"
 	"context"
 	"crypto/tls"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/smtp"
 	"os"
@@ -16,28 +17,31 @@ import (
 	"syscall"
 	"time"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
-	batchSize        = 32
-	concurrencyLimit = 8
-	connectTimeout   = 30 * time.Second
-	runTimeout       = 2 * time.Minute
-	pollInterval     = time.Second
-	errorInterval    = 10 * time.Second
+	batchSize         = 32
+	concurrencyLimit  = 8
+	connectTimeout    = 30 * time.Second
+	runTimeout        = 2 * time.Minute
+	pollInterval      = time.Second
+	errorInterval     = 10 * time.Second
+	awsRequestTimeout = 3 * time.Second // without it, requests wait for as long as the user does when KMS cannot be reached
 )
 
 func main() {
+	utils.InitLogging()
 	os.Exit(run())
 }
 
 func run() int {
 	s, err := loadSettings()
 	if err != nil {
-		log.Print("loading settings error: ", err)
+		slog.Error("loading settings failed", "error", err)
 		return 2
 	}
 
@@ -46,32 +50,38 @@ func run() int {
 
 	pool, err := connect(ctx, s.databaseUrl)
 	if err != nil {
-		log.Print("connecting to database error: ", err)
+		slog.Error("connecting to the database failed", "error", err)
 		return 1
 	}
 	defer pool.Close()
 
 	timeProvider := adapters.NewSystemTimeProvider()
-	awsConfig, err := config.LoadDefaultConfig(ctx)
+	awsConfig, err := config.LoadDefaultConfig(ctx, config.WithHTTPClient(awshttp.NewBuildableClient().WithTimeout(awsRequestTimeout)))
 	if err != nil {
-		log.Print("loading AWS configuration error: ", err)
+		slog.Error("loading the AWS configuration failed", "error", err)
 		return 1
 	}
+	metrics := adapters.NewPrometheusMetrics()
 	// no MAC key: the relay only decrypts events
-	kmsClient, err := adapters.NewAwsKmsClient(kms.NewFromConfig(awsConfig), s.kmsDataKeyId, "", timeProvider, adapters.DekCacheLimits{
+	kmsClient, err := adapters.NewAwsKmsClient(kms.NewFromConfig(awsConfig, metrics.InstrumentKms), s.kmsDataKeyId, "", timeProvider, adapters.DekCacheLimits{
 		MaxAge:     5 * time.Minute,
 		MaxUses:    1 << 20,
 		MaxEntries: 1000,
 	})
 	if err != nil {
-		log.Print("initializing KMS client error: ", err)
+		slog.Error("initializing the KMS client failed", "error", err)
 		return 1
 	}
 
-	service := app.NewOutboxService(adapters.NewYsqlClient(pool, kmsClient), newEmailClient(s), timeProvider, batchSize, concurrencyLimit)
-	log.Print("outbox relay started")
+	if err := metrics.Listen(s.metricsAddr); err != nil {
+		slog.Error("serving metrics failed", "error", err)
+		return 1
+	}
+
+	service := app.NewOutboxService(adapters.NewYsqlClient(pool, kmsClient), metrics.InstrumentEmailClient(newEmailClient(s)), timeProvider, metrics, batchSize, concurrencyLimit)
+	slog.Info("outbox relay started")
 	relay(ctx, service)
-	log.Print("outbox relay stopped")
+	slog.Info("outbox relay stopped")
 	return 0
 }
 
@@ -80,7 +90,7 @@ func relay(ctx context.Context, service *app.OutboxService) {
 		count, err := runBatch(ctx, service)
 		var delay time.Duration
 		if err != nil {
-			log.Print("outbox relay error: ", err)
+			slog.Error("handling outbox events failed", "error", err)
 			delay = errorInterval
 		} else if count == 0 {
 			delay = pollInterval
@@ -101,6 +111,7 @@ func runBatch(ctx context.Context, service *app.OutboxService) (int64, error) {
 
 type settings struct {
 	databaseUrl  string
+	metricsAddr  string
 	kmsDataKeyId string
 	smtpAddr     string
 	smtpHost     string
@@ -120,6 +131,7 @@ func loadSettings() (settings, error) {
 	}
 	s := settings{
 		databaseUrl:  required("DATABASE_URL"),
+		metricsAddr:  required("METRICS_ADDR"),
 		kmsDataKeyId: required("KMS_DATA_KEY_ID"),
 		smtpAddr:     required("SMTP_ADDR"),
 		smtpUsername: os.Getenv("SMTP_USERNAME"),

@@ -3,8 +3,9 @@ package main
 import (
 	"bruger/adapters"
 	"bruger/app"
+	"bruger/utils"
 	"context"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -19,13 +20,15 @@ const (
 )
 
 func main() {
+	utils.InitLogging()
 	os.Exit(run())
 }
 
 func run() int {
+	start := time.Now()
 	databaseUrl := os.Getenv("DATABASE_URL")
 	if databaseUrl == "" {
-		log.Print("loading settings error: missing environment variables: DATABASE_URL")
+		slog.Error("loading settings failed", "error", "missing environment variables: DATABASE_URL")
 		return 2
 	}
 
@@ -34,7 +37,7 @@ func run() int {
 
 	pool, err := connect(ctx, databaseUrl)
 	if err != nil {
-		log.Print("connecting to database error: ", err)
+		slog.Error("connecting to the database failed", "error", err)
 		return 1
 	}
 	defer pool.Close()
@@ -44,11 +47,17 @@ func run() int {
 
 	service := app.NewPartitionService(adapters.NewYsqlClient(pool, nil), adapters.NewSystemTimeProvider())
 	result, err := service.Run(ctx)
-	log.Printf("security event partitions: created %d, dropped %d, %d future ones exist", len(result.Created), len(result.Dropped), result.FutureCount)
+	attrs := []any{
+		"duration_ms", time.Since(start).Milliseconds(),
+		"created", len(result.Created),
+		"dropped", len(result.Dropped),
+		"future", result.FutureCount,
+	}
 	if err != nil {
-		log.Print("partitions error: ", err)
+		slog.Error("maintaining partitions failed", append(attrs, "error", err)...)
 		return 1
 	}
+	slog.Info("maintaining partitions finished", attrs...)
 	return 0
 }
 

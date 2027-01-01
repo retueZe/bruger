@@ -126,6 +126,10 @@ func (c *ysqlConnection) SecurityEventPartition() ports.SecurityEventPartitionRe
 	return securityEventPartitionRepository{c}
 }
 
+func (c *ysqlConnection) OutboxEvent() ports.OutboxEventReadRepository {
+	return outboxEventReadRepository{c}
+}
+
 func (c *ysqlConnection) Transact(ctx context.Context, cb func(tx ports.Transaction)) (int64, error) {
 	t := &ysqlTransaction{kms: c.kms}
 	cb(t)
@@ -1440,6 +1444,25 @@ func openOutboxEventData(ctx context.Context, kms ports.KmsClient, id valueobjec
 	default:
 		return nil, fmt.Errorf("unknown outbox event type %q", eventType)
 	}
+}
+
+type outboxEventReadRepository struct {
+	c *ysqlConnection
+}
+
+func (r outboxEventReadRepository) GetOldestFiresAt(ctx context.Context) (*time.Time, error) {
+	var firesAt time.Time
+	found, err := r.c.get(ctx, `SELECT fires_at FROM outbox_event WHERE dead = false ORDER BY fires_at LIMIT 1`, nil, &firesAt)
+	if !found || err != nil {
+		return nil, err
+	}
+	return &firesAt, nil
+}
+
+func (r outboxEventReadRepository) CountDead(ctx context.Context) (int64, error) {
+	var count int64
+	_, err := r.c.get(ctx, `SELECT count(*) FROM outbox_event WHERE dead = true`, nil, &count)
+	return count, err
 }
 
 type outboxEventWriteRepository struct {

@@ -3,8 +3,9 @@ package controllers
 import (
 	"bruger/app"
 	"bruger/domain/valueobjects"
+	"bruger/utils"
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -55,14 +56,14 @@ func quotedString(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
 
-func writeOAuthError(w http.ResponseWriter, challenge string, e *oauthError) {
+func writeOAuthError(w http.ResponseWriter, r *http.Request, challenge string, e *oauthError) {
 	if e.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", challenge)
 	}
-	writeErrorBody(w, e)
+	writeErrorBody(w, r, e)
 }
 
-func writeBearerError(w http.ResponseWriter, challenge string, e *oauthError) {
+func writeBearerError(w http.ResponseWriter, r *http.Request, challenge string, e *oauthError) {
 	if e.code == "" {
 		w.Header().Set("WWW-Authenticate", challenge)
 		w.WriteHeader(e.status)
@@ -75,21 +76,31 @@ func writeBearerError(w http.ResponseWriter, challenge string, e *oauthError) {
 		}
 		w.Header().Set("WWW-Authenticate", challenge)
 	}
-	writeErrorBody(w, e)
+	writeErrorBody(w, r, e)
 }
 
-func writeErrorBody(w http.ResponseWriter, e *oauthError) {
-	writeJson(w, e.status, struct {
+func writeErrorBody(w http.ResponseWriter, r *http.Request, e *oauthError) {
+	writeJson(w, r, e.status, struct {
 		Error       string `json:"error"`
 		Description string `json:"error_description,omitempty"`
 	}{e.code, e.description})
 }
 
-func writeJson(w http.ResponseWriter, status int, value any) {
+// logOAuthFailure logs the real reason, because the client gets a vague one.
+func logOAuthFailure(r *http.Request, action string, failure *oauthError, err error, attrs ...any) {
+	attrs = append(attrs, "error", err)
+	if failure.status >= http.StatusInternalServerError {
+		utils.LogError(r.Context(), action+" failed", attrs...)
+	} else {
+		slog.InfoContext(r.Context(), action+" failed", attrs...)
+	}
+}
+
+func writeJson(w http.ResponseWriter, r *http.Request, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(value); err != nil {
-		log.Printf("write json: %v", err)
+		utils.LogError(r.Context(), "writing JSON failed", "error", err)
 	}
 }
 

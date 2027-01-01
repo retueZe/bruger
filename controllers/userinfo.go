@@ -3,7 +3,6 @@ package controllers
 import (
 	"bruger/app"
 	"bruger/utils"
-	"log"
 	"net/http"
 )
 
@@ -27,16 +26,17 @@ func (c *UserinfoController) Post(w http.ResponseWriter, r *http.Request) {
 
 	accessToken, failure := readBearerToken(r)
 	if failure != nil {
-		writeBearerError(w, c.challenge, failure)
+		writeBearerError(w, r, c.challenge, failure)
 		return
 	}
 	userinfo, err := c.service.Get(r.Context(), accessToken)
 	if err != nil {
-		log.Printf("userinfo: %v", err)
-		writeBearerError(w, c.challenge, userinfoFailure(err))
+		failure := userinfoFailure(err)
+		logOAuthFailure(r, "userinfo", failure, err)
+		writeBearerError(w, r, c.challenge, failure)
 		return
 	}
-	writeJson(w, http.StatusOK, userinfoResponse{
+	writeJson(w, r, http.StatusOK, userinfoResponse{
 		Subject:       userinfo.Subject,
 		Email:         userinfo.Email,
 		EmailVerified: userinfo.EmailVerified,

@@ -4,12 +4,12 @@ import (
 	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/ports"
+	"bruger/utils"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"log"
 	"slices"
 	"time"
 )
@@ -161,7 +161,7 @@ func (s *AccountService) Get(ctx context.Context, sessionId valueobjects.Account
 		// users remove stolen passkeys on this page, so it has to work without the events too
 		events, eventsErr := listEvents(ctx, conn, clients, user.Id, now)
 		if eventsErr != nil {
-			log.Printf("account service: listing security events: %v", eventsErr)
+			utils.LogError(ctx, "listing security events failed", "error", eventsErr)
 		}
 		change, err := conn.EmailChange().GetByUser(ctx, user.Id)
 		if err != nil {

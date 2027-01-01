@@ -2,7 +2,7 @@ package controllers
 
 import (
 	"context"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -22,7 +22,7 @@ func (c *HealthController) Get(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), healthPingTimeout)
 	defer cancel()
 	if err := c.ping(ctx); err != nil {
-		log.Printf("health: %v", err)
+		slog.ErrorContext(r.Context(), "health check failed", "error", err)
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

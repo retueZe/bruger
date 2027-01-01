@@ -63,12 +63,13 @@ type TokenService struct {
 	random       ports.Random
 	timeProvider ports.TimeProvider
 	signer       ports.TokenSigner
+	telemetry    ports.Telemetry
 	issuer       string
 	lifetimes    TokenLifetimes
 }
 
-func NewTokenService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, signer ports.TokenSigner, issuer string, lifetimes TokenLifetimes) *TokenService {
-	return &TokenService{dbClient, random, timeProvider, signer, issuer, lifetimes}
+func NewTokenService(dbClient ports.DbClient, random ports.Random, timeProvider ports.TimeProvider, signer ports.TokenSigner, telemetry ports.Telemetry, issuer string, lifetimes TokenLifetimes) *TokenService {
+	return &TokenService{dbClient, random, timeProvider, signer, telemetry, issuer, lifetimes}
 }
 
 func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (*TokenSet, error) {
@@ -163,6 +164,7 @@ func (s *TokenService) ExchangeCode(ctx context.Context, p ExchangeCodeParams) (
 	if err != nil {
 		return nil, err
 	}
+	s.telemetry.TokensIssued("authorization_code", s.signer.KeyId())
 	return tokens, nil
 }
 
@@ -220,10 +222,12 @@ func (s *TokenService) Refresh(ctx context.Context, p RefreshParams) (*TokenSet,
 	if err != nil {
 		return nil, err
 	}
+	s.telemetry.TokensIssued("refresh_token", s.signer.KeyId())
 	return tokens, nil
 }
 
 func (s *TokenService) revokeReplayedCode(ctx context.Context, conn ports.DbConnection, code *entities.AuthorizationCode, now time.Time) error {
+	s.telemetry.CodeReplayed()
 	if err := revokeUserSession(ctx, conn, s.random, *code.UserSessionId, valueobjects.SecurityEventTokenCodeReplayed, now); err != nil {
 		return err
 	}

@@ -2,20 +2,21 @@ package controllers
 
 import (
 	"bruger/app"
+	"bruger/ports"
 	"bruger/utils"
 	"errors"
-	"log"
 	"net/http"
 	"net/url"
 )
 
 type TokenController struct {
 	service   *app.TokenService
+	telemetry ports.Telemetry
 	challenge string
 }
 
-func NewTokenController(service *app.TokenService, realm string) *TokenController {
-	return &TokenController{service, basicChallenge(realm)}
+func NewTokenController(service *app.TokenService, telemetry ports.Telemetry, realm string) *TokenController {
+	return &TokenController{service, telemetry, basicChallenge(realm)}
 }
 
 type tokenResponse struct {
@@ -30,17 +31,17 @@ func (c *TokenController) Post(w http.ResponseWriter, r *http.Request) {
 	setTokenHeaders(w)
 
 	if !parseForm(w, r) {
-		writeOAuthError(w, c.challenge, invalidRequest("the request body is malformed"))
+		c.fail(w, r, invalidRequest("the request body is malformed"))
 		return
 	}
 	credentials, failure := readClientCredentials(r)
 	if failure != nil {
-		writeOAuthError(w, c.challenge, failure)
+		c.fail(w, r, failure)
 		return
 	}
 	grantType, failure := requiredParam(r.PostForm, "grant_type")
 	if failure != nil {
-		writeOAuthError(w, c.challenge, failure)
+		c.fail(w, r, failure)
 		return
 	}
 
@@ -50,14 +51,14 @@ func (c *TokenController) Post(w http.ResponseWriter, r *http.Request) {
 	case "authorization_code":
 		var p app.ExchangeCodeParams
 		if p, failure = parseExchangeCodeParams(r.PostForm, credentials); failure != nil {
-			writeOAuthError(w, c.challenge, failure)
+			c.fail(w, r, failure)
 			return
 		}
 		tokens, err = c.service.ExchangeCode(r.Context(), p)
 	case "refresh_token":
 		rawRefreshToken, failure := requiredParam(r.PostForm, "refresh_token")
 		if failure != nil {
-			writeOAuthError(w, c.challenge, failure)
+			c.fail(w, r, failure)
 			return
 		}
 		tokens, err = c.service.Refresh(r.Context(), app.RefreshParams{
@@ -65,22 +66,28 @@ func (c *TokenController) Post(w http.ResponseWriter, r *http.Request) {
 			RefreshToken: parseRefreshToken(rawRefreshToken),
 		})
 	default:
-		writeOAuthError(w, c.challenge, &oauthError{http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported"})
+		c.fail(w, r, &oauthError{http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported"})
 		return
 	}
 	if err != nil {
-		log.Printf("token: %v", err)
-		writeOAuthError(w, c.challenge, tokenFailure(err))
+		failure := tokenFailure(err)
+		logOAuthFailure(r, "token request", failure, err, "client_id", base64Url.EncodeToString(credentials.ClientId[:]))
+		c.fail(w, r, failure)
 		return
 	}
 
-	writeJson(w, http.StatusOK, tokenResponse{
+	writeJson(w, r, http.StatusOK, tokenResponse{
 		AccessToken:  tokens.AccessToken,
 		TokenType:    "Bearer",
 		ExpiresIn:    int64(tokens.ExpiresIn.Seconds()),
 		RefreshToken: base64Url.EncodeToString(tokens.RefreshToken[:]),
 		IdToken:      tokens.IdToken,
 	})
+}
+
+func (c *TokenController) fail(w http.ResponseWriter, r *http.Request, failure *oauthError) {
+	c.telemetry.TokenRequestFailed(failure.code)
+	writeOAuthError(w, r, c.challenge, failure)
 }
 
 func parseExchangeCodeParams(form url.Values, credentials app.ClientCredentials) (app.ExchangeCodeParams, *oauthError) {

@@ -3,8 +3,9 @@ package main
 import (
 	"bruger/adapters"
 	"bruger/app"
+	"bruger/utils"
 	"context"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
@@ -21,13 +22,15 @@ const (
 )
 
 func main() {
+	utils.InitLogging()
 	os.Exit(run())
 }
 
 func run() int {
+	start := time.Now()
 	databaseUrl := os.Getenv("DATABASE_URL")
 	if databaseUrl == "" {
-		log.Print("loading settings error: missing environment variables: DATABASE_URL")
+		slog.Error("loading settings failed", "error", "missing environment variables: DATABASE_URL")
 		return 2
 	}
 
@@ -36,7 +39,7 @@ func run() int {
 
 	pool, err := connect(ctx, databaseUrl)
 	if err != nil {
-		log.Print("connecting to database error: ", err)
+		slog.Error("connecting to the database failed", "error", err)
 		return 1
 	}
 	defer pool.Close()
@@ -46,15 +49,21 @@ func run() int {
 
 	service := app.NewCleanupService(adapters.NewYsqlClient(pool, nil), adapters.NewSystemTimeProvider(), grace, batchSize)
 	result, err := service.Run(ctx)
-	if result.Total() > 0 {
-		log.Printf("deleted %d authorization sessions, %d authorization codes, %d user sessions, %d email verification windows, %d account sessions, %d email changes, %d account undos",
-			result.AuthorizationSessions, result.AuthorizationCodes, result.UserSessions, result.EmailVerificationWindows,
-			result.AccountSessions, result.EmailChanges, result.AccountUndos)
+	attrs := []any{
+		"duration_ms", time.Since(start).Milliseconds(),
+		"authorization_sessions", result.AuthorizationSessions,
+		"authorization_codes", result.AuthorizationCodes,
+		"user_sessions", result.UserSessions,
+		"email_verification_windows", result.EmailVerificationWindows,
+		"account_sessions", result.AccountSessions,
+		"email_changes", result.EmailChanges,
+		"account_undos", result.AccountUndos,
 	}
 	if err != nil {
-		log.Print("cleanup error: ", err)
+		slog.Error("cleanup failed", append(attrs, "error", err)...)
 		return 1
 	}
+	slog.Info("cleanup finished", attrs...)
 	return 0
 }
 

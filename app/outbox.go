@@ -5,9 +5,10 @@ import (
 	"bruger/domain/valueobjects"
 	"bruger/ports"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -16,6 +17,7 @@ type OutboxService struct {
 	dbClient         ports.DbClient
 	emailClient      ports.EmailClient
 	timeProvider     ports.TimeProvider
+	telemetry        ports.Telemetry
 	limit            int
 	concurrencyLimit int
 }
@@ -26,8 +28,8 @@ const (
 
 var errOutboxEmailExpired = errors.New("expired before it was sent")
 
-func NewOutboxService(dbClient ports.DbClient, emailClient ports.EmailClient, timeProvider ports.TimeProvider, limit int, concurrencyLimit int) *OutboxService {
-	return &OutboxService{dbClient, emailClient, timeProvider, limit, concurrencyLimit}
+func NewOutboxService(dbClient ports.DbClient, emailClient ports.EmailClient, timeProvider ports.TimeProvider, telemetry ports.Telemetry, limit int, concurrencyLimit int) *OutboxService {
+	return &OutboxService{dbClient, emailClient, timeProvider, telemetry, limit, concurrencyLimit}
 }
 
 func (s *OutboxService) Run(ctx context.Context) (int64, error) {
@@ -58,16 +60,17 @@ func (s *OutboxService) Run(ctx context.Context) (int64, error) {
 				if !ok {
 					break
 				}
+				eventId := hex.EncodeToString(res.Id[:])
 				if res.ShouldMarkAsDead {
-					log.Printf("outbox service: event %x is dead: %v", res.Id, res.Error)
+					slog.Error("outbox event is dead", "event_id", eventId, "error", res.Error)
 					repo.MarkAsDead(res.Id)
 				} else if res.Backoff != nil {
-					log.Printf("outbox service: event %x will be retried in %s: %v", res.Id, *res.Backoff, res.Error)
+					slog.Warn("outbox event will be retried", "event_id", eventId, "retry_in", res.Backoff.String(), "error", res.Error)
 					now := s.timeProvider.Now()
 					repo.NextAttempt(res.Id, now.Add(*res.Backoff))
 				} else {
 					if res.Error != nil {
-						log.Printf("outbox service: event %x is dropped: %v", res.Id, res.Error)
+						slog.Warn("outbox event is dropped", "event_id", eventId, "error", res.Error)
 					}
 					repo.Delete(res.Id)
 				}
@@ -83,6 +86,19 @@ type handlerResult struct {
 	Id               valueobjects.RandomId
 	ShouldMarkAsDead bool
 	Backoff          *time.Duration
+}
+
+func (r *handlerResult) emailOutcome() ports.EmailOutcome {
+	switch {
+	case r.ShouldMarkAsDead:
+		return ports.EmailDead
+	case r.Backoff != nil:
+		return ports.EmailRetried
+	case r.Error != nil:
+		return ports.EmailDropped
+	default:
+		return ports.EmailSent
+	}
 }
 
 var sendEmailBackoffs = []time.Duration{
@@ -104,7 +120,9 @@ func (s *OutboxService) handle(ctx context.Context, in <-chan *entities.OutboxEv
 			}
 			switch data := item.Data.(type) {
 			case ports.SendEmailOutboxEventData:
-				out <- s.sendEmail(item, data)
+				result := s.sendEmail(item, data)
+				s.telemetry.EmailHandled(result.emailOutcome())
+				out <- result
 			case ports.InvalidOutboxEventData:
 				out <- &handlerResult{
 					Error:            data.Error,

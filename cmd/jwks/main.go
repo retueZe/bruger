@@ -2,6 +2,7 @@ package main
 
 import (
 	"bruger/adapters"
+	"bruger/utils"
 	"bytes"
 	"context"
 	"crypto"
@@ -10,7 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"math/big"
 	"os"
 	"os/signal"
@@ -31,13 +32,14 @@ const (
 )
 
 func main() {
+	utils.InitLogging()
 	os.Exit(run())
 }
 
 func run() int {
 	s, err := loadSettings()
 	if err != nil {
-		log.Print("loading settings error: ", err)
+		slog.Error("loading settings failed", "error", err)
 		return 2
 	}
 
@@ -47,7 +49,7 @@ func run() int {
 	defer cancel()
 
 	if err := publish(ctx, s); err != nil {
-		log.Print("publishing key set error: ", err)
+		slog.Error("publishing the key set failed", "error", err)
 		return 1
 	}
 	return 0
@@ -95,7 +97,7 @@ func publish(ctx context.Context, s settings) error {
 	if err != nil {
 		return fmt.Errorf("uploading to %s: %w", s.bucket, err)
 	}
-	log.Printf("published key set with %s, active key is %s", strings.Join(keyIds, ", "), signer.KeyId())
+	slog.Info("published the key set", "kids", keyIds, "active_kid", signer.KeyId())
 	return nil
 }
 

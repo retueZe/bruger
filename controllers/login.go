@@ -3,9 +3,10 @@ package controllers
 import (
 	"bruger/app"
 	"bruger/domain/valueobjects"
+	"bruger/ports"
 	"bruger/utils"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 )
@@ -22,12 +23,13 @@ const (
 )
 
 type LoginController struct {
-	service *app.LoginService
-	rpId    string
+	service   *app.LoginService
+	telemetry ports.Telemetry
+	rpId      string
 }
 
-func NewPasskeyController(service *app.LoginService, rpId string) *LoginController {
-	return &LoginController{service, rpId}
+func NewPasskeyController(service *app.LoginService, telemetry ports.Telemetry, rpId string) *LoginController {
+	return &LoginController{service, telemetry, rpId}
 }
 
 func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
@@ -35,32 +37,39 @@ func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
 
 	sessionId, ok := readSessionId(r)
 	if !ok {
-		renderPasskeyError(w, r, sessionExpiredMessage)
+		c.refuse(w, r, ports.LoginSessionExpired, sessionExpiredMessage)
 		return
 	}
 	if !parseForm(w, r) {
-		renderPasskeyError(w, r, unreadablePasskeyMessage)
+		c.refuse(w, r, ports.LoginPasskeyInvalid, unreadablePasskeyMessage)
 		return
 	}
 	loginParams, ok := parseLoginParams(r, sessionId)
 	if !ok {
-		renderPasskeyError(w, r, unreadablePasskeyMessage)
+		c.refuse(w, r, ports.LoginPasskeyInvalid, unreadablePasskeyMessage)
 		return
 	}
 
 	result, err := c.service.Login(r.Context(), loginParams)
 	if err != nil {
-		log.Printf("passkey: %v", err)
-		message, ok := loginErrorMessage(err)
-		if !ok {
-			http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		outcome, message := describeLoginError(err)
+		if outcome == ports.LoginFailed {
+			utils.LogError(r.Context(), "signing in failed", "error", err)
+			c.telemetry.LoginFinished(outcome)
+			renderServerError(w, r)
 			return
 		}
+		slog.InfoContext(r.Context(), "signing in was refused", "error", err)
 		if errors.Is(err, app.ErrPasskeyNotFound) {
 			w.Header().Set("HX-Trigger", `{"unknown-passkey":{"credentialId":"`+base64Url.EncodeToString(loginParams.Assertion.CredentialId)+`"}}`)
 		}
-		renderPasskeyError(w, r, message)
+		c.refuse(w, r, outcome, message)
 		return
+	}
+	if loginParams.Registration != nil {
+		c.telemetry.LoginFinished(ports.LoginRegistered)
+	} else {
+		c.telemetry.LoginFinished(ports.LoginSucceeded)
 	}
 
 	query := url.Values{"code": {base64Url.EncodeToString(result.Code[:])}}
@@ -69,17 +78,22 @@ func (c *LoginController) Post(w http.ResponseWriter, r *http.Request) {
 	}
 	location, err := withQuery(result.Client.RedirectUri, query)
 	if err != nil {
-		log.Printf("passkey: registered redirect URI: %v", err)
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		slog.ErrorContext(r.Context(), "parsing a registered redirect URI failed", "error", err)
+		renderServerError(w, r)
 		return
 	}
 
 	if err := setAcceptedPasskeysTrigger(w, c.rpId, result.Passkeys); err != nil {
-		log.Printf("passkey: accepted passkeys: %v", err)
+		slog.ErrorContext(r.Context(), "listing accepted passkeys failed", "error", err)
 	}
 	clearSessionCookie(w)
 	w.Header().Set("HX-Redirect", location)
 	w.WriteHeader(http.StatusOK)
+}
+
+func (c *LoginController) refuse(w http.ResponseWriter, r *http.Request, outcome ports.LoginOutcome, message string) {
+	c.telemetry.LoginFinished(outcome)
+	renderPasskeyError(w, r, message)
 }
 
 func parseLoginParams(r *http.Request, sessionId valueobjects.AuthorizationSessionId) (app.LoginParams, bool) {
@@ -98,31 +112,31 @@ func parseLoginParams(r *http.Request, sessionId valueobjects.AuthorizationSessi
 	return p, ok
 }
 
-func loginErrorMessage(err error) (string, bool) {
+func describeLoginError(err error) (ports.LoginOutcome, string) {
 	switch {
 	case utils.IsAny(err, app.ErrLoginSessionNotFound, app.ErrLoginSessionExpired, app.ErrLoginClientNotFound):
-		return sessionExpiredMessage, true
+		return ports.LoginSessionExpired, sessionExpiredMessage
 	case errors.Is(err, app.ErrPasskeyChallengeMismatch):
-		return outdatedPageMessage, true
+		return ports.LoginSessionExpired, outdatedPageMessage
 	case errors.Is(err, app.ErrPasskeyNotFound):
-		return unknownPasskeyMessage, true
+		return ports.LoginPasskeyNotFound, unknownPasskeyMessage
 	case errors.Is(err, app.ErrPasskeyUserNotVerified):
-		return userNotVerifiedMessage, true
+		return ports.LoginPasskeyInvalid, userNotVerifiedMessage
 	case errors.Is(err, app.ErrLoginEmailNotVerified):
-		return emailNotVerifiedMessage, true
+		return ports.LoginRefused, emailNotVerifiedMessage
 	case errors.Is(err, app.ErrPasskeyRejected):
-		return rejectedPasskeyMessage, true
+		return ports.LoginPasskeyRejected, rejectedPasskeyMessage
 	case errors.Is(err, app.ErrLoginEmailChanged):
-		return emailChangedMessage, true
+		return ports.LoginRefused, emailChangedMessage
 	case errors.Is(err, app.ErrLoginAccountUndone):
-		return accountUndoneMessage, true
+		return ports.LoginRefused, accountUndoneMessage
 	case errors.Is(err, app.ErrLoginEmailReserved):
-		return reservedMessage, true
+		return ports.LoginRefused, reservedMessage
 	case errors.Is(err, app.ErrLoginAccountCreatedConcurrently):
-		return accountCreatedMessage, true
+		return ports.LoginRefused, accountCreatedMessage
 	case errors.Is(err, app.ErrPasskeyAlreadyExists), isUnverifiedPasskey(err):
-		return unverifiedPasskeyMessage, true
+		return ports.LoginPasskeyInvalid, unverifiedPasskeyMessage
 	default:
-		return "", false
+		return ports.LoginFailed, ""
 	}
 }

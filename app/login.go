@@ -8,7 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"log"
+	"log/slog"
 	"time"
 )
 
@@ -236,7 +236,8 @@ func (s *LoginService) verifyAssertion(ctx context.Context, conn ports.DbConnect
 			})
 		})
 		if recordErr != nil {
-			log.Printf("login service: recording a rejected passkey: %v", recordErr)
+			// an error even if the client has left, because the security log is incomplete
+			slog.ErrorContext(ctx, "recording a rejected passkey failed", "error", recordErr)
 		}
 	}
 	return credential, err
@@ -260,12 +261,12 @@ func (s *LoginService) verifySessionUser(ctx context.Context, conn ports.DbConne
 func (s *LoginService) acceptedPasskeys(ctx context.Context, conn ports.DbConnection, userId valueobjects.UserId) *AcceptedPasskeys {
 	user, err := conn.User().Get(ctx, userId)
 	if err != nil {
-		log.Printf("login service: reading the user for password managers: %v", err)
+		utils.LogError(ctx, "reading the user for password managers failed", "error", err)
 		return nil
 	}
 	credentialIds, err := conn.Credential().ListIdsByUser(ctx, userId)
 	if err != nil {
-		log.Printf("login service: reading passkeys for password managers: %v", err)
+		utils.LogError(ctx, "reading passkeys for password managers failed", "error", err)
 		return nil
 	}
 	if user == nil || len(credentialIds) == 0 {

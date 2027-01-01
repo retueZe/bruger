@@ -1,0 +1,92 @@
+# The scrape job of the backend must be named "backend" in every environment.
+groups:
+  - name: bruger
+    rules:
+      - alert: SendBudgetExhausted
+        expr: sum(increase(email_refusals_total{reason="budget"}[5m])) > 0
+        annotations:
+          summary: Verification emails are refused because the send budget is used up
+          description: Either someone is abusing the email form, or the budget is too small.
+
+      - alert: EmailsStuck
+        expr: max(outbox_oldest_due_seconds) > 300
+        annotations:
+          summary: The oldest due email has been waiting for {{ $value | humanizeDuration }}
+          description: The outbox relay stopped or can't keep up.
+
+      # at least 5, because a single email can fail 3 times in 15 minutes
+      - alert: EmailFailures
+        expr: |
+          sum(increase(email_sends_total{result!="sent"}[15m]))
+            >= clamp_min(0.1 * sum(increase(email_sends_total[15m])), 5)
+        annotations:
+          summary: "{{ $value | humanize }} attempts to send an email failed in 15 minutes, at least 10% of all"
+          description: The SMTP server is down, or the credentials are wrong. The log of the outbox relay has the errors.
+
+      - alert: DeadOutboxEvents
+        expr: max(outbox_dead_events) > 0
+        annotations:
+          summary: "{{ $value }} outbox events won't be tried again"
+          description: They ran out of attempts or can't be read. Find out why in the log of the outbox relay, then clear them by hand.
+
+      - alert: CodeReplay
+        expr: sum(increase(code_replays_total[15m])) > 0
+        annotations:
+          summary: An authorization code was used twice
+          description: It may have been stolen. The session created with it is revoked. The log of the backend has the client ID.
+
+      # at least 20, because 10 times a baseline of almost nothing is one mistake
+      - alert: LoginFailureSpike
+        expr: |
+          sum(increase(logins_total{result=~"rejected|invalid"}[1h]))
+            > 10 * sum(increase(logins_total{result=~"rejected|invalid"}[7d])) / (7 * 24)
+          and sum(increase(logins_total{result=~"rejected|invalid"}[1h])) > 20
+        annotations:
+          summary: "{{ $value | humanize }} sign-ins failed in the last hour, over 10 times the weekly average"
+          description: Someone is trying to break into accounts, or a client is broken.
+
+      # at least 10, because a single call is tried 3 times
+      - alert: KmsErrors
+        expr: |
+          sum(increase(kms_requests_total{result="error"}[5m]))
+            >= clamp_min(0.01 * sum(increase(kms_requests_total[5m])), 10)
+        annotations:
+          summary: "{{ $value | humanize }} KMS requests failed in 5 minutes, at least 1% of all"
+          description: KMS is throttling or cannot be reached, or permissions are missing.
+
+      # Health checks and bots that look for other pages would hide the errors when there is little traffic.
+      # A failed authorization request isn't a 5xx: it sends the user back to the client with an error.
+      - alert: ServerErrors
+        expr: |
+          sum(
+            increase(http_requests_total{route!~"GET /health|unmatched", status=~"5.."}[5m])
+              or increase(authorize_errors_total{error="server_error"}[5m])
+          )
+            >= clamp_min(0.01 * sum(increase(http_requests_total{route!~"GET /health|unmatched"}[5m])), 5)
+        annotations:
+          summary: "{{ $value | humanize }} requests failed with a server error in 5 minutes, at least 1% of all"
+          description: The log of the backend has the errors. Search for level ERROR.
+
+      - alert: BackendUnhealthy
+        expr: |
+          absent(up{job="backend"} == 1)
+            or sum(rate(http_requests_total{route="GET /health", status="503"}[2m]))
+              / sum(rate(http_requests_total{route="GET /health"}[2m])) > 0.5
+        for: 1m
+        annotations:
+          summary: The backend is down or can't reach the database
+
+      - alert: MeasurementsMissing
+        expr: |
+          (absent(outbox_oldest_due_seconds) or absent(security_event_future_partitions))
+            and on() up{job="backend"} == 1
+        for: 5m
+        annotations:
+          summary: The backend can't measure the outbox or the partitions of security events
+          description: EmailsStuck, DeadOutboxEvents and EventPartitionsRunningOut can't fire until it does. The log of the backend has the error.
+
+      - alert: EventPartitionsRunningOut
+        expr: min(security_event_future_partitions) < 2
+        annotations:
+          summary: Only {{ $value }} future partitions of security events are left
+          description: The partition job stopped creating them at least a month ago. Sign-ins fail once the current month has no partition.

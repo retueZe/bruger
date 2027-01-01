@@ -2,9 +2,11 @@ package controllers
 
 import (
 	"bruger/domain/valueobjects"
-	"log"
+	"bruger/utils"
+	"context"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/a-h/templ"
 )
@@ -15,6 +17,15 @@ const (
 	accountVerifierCookie      = "__Host-account_code_verifier"
 	maxFormSize                = 64 << 10
 )
+
+// WithTimeout has to end a request before the proxy stops waiting for it. Otherwise it looks as if the client had left.
+func WithTimeout(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
 
 func setPageHeaders(w http.ResponseWriter) {
 	h := w.Header()
@@ -28,8 +39,12 @@ func render(w http.ResponseWriter, r *http.Request, status int, component templ.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	if err := component.Render(r.Context(), w); err != nil {
-		log.Printf("render: %v", err)
+		utils.LogError(r.Context(), "rendering failed", "error", err)
 	}
+}
+
+func renderServerError(w http.ResponseWriter, r *http.Request) {
+	http.Error(w, "Something went wrong. Please try again later.\nReference: "+utils.RequestId(r.Context()), http.StatusInternalServerError)
 }
 
 func parseForm(w http.ResponseWriter, r *http.Request) bool {

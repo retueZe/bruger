@@ -5,7 +5,6 @@ import (
 	"bruger/pages"
 	"bruger/utils"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 )
@@ -53,8 +52,8 @@ func (c *EmailController) Post(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, app.ErrEmailUnavailable):
 		renderEmailForm(w, r, http.StatusUnprocessableEntity, pages.EmailFormProps{Email: email, Error: emailUnavailableMessage})
 	case err != nil:
-		log.Printf("email: %v", err)
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		utils.LogError(r.Context(), "requesting a verification email failed", "error", err)
+		renderServerError(w, r)
 	default:
 		renderEmailForm(w, r, http.StatusOK, pages.EmailFormProps{Email: email, Sent: true})
 	}

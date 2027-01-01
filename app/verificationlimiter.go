@@ -6,7 +6,7 @@ import (
 	"bruger/utils"
 	"context"
 	"crypto/sha256"
-	"log"
+	"log/slog"
 	"sync/atomic"
 	"time"
 )
@@ -21,17 +21,19 @@ type EmailVerificationLimit struct {
 type VerificationLimiter struct {
 	budget           *utils.TokenBucket
 	timeProvider     ports.TimeProvider
+	telemetry        ports.Telemetry
 	limits           []EmailVerificationLimit
 	budgetReportedAt atomic.Int64
 }
 
-func NewVerificationLimiter(budget *utils.TokenBucket, timeProvider ports.TimeProvider, limits []EmailVerificationLimit) *VerificationLimiter {
-	return &VerificationLimiter{budget: budget, timeProvider: timeProvider, limits: limits}
+func NewVerificationLimiter(budget *utils.TokenBucket, timeProvider ports.TimeProvider, telemetry ports.Telemetry, limits []EmailVerificationLimit) *VerificationLimiter {
+	return &VerificationLimiter{budget: budget, timeProvider: timeProvider, telemetry: telemetry, limits: limits}
 }
 
-func (l *VerificationLimiter) take() error {
+func (l *VerificationLimiter) take(ctx context.Context) error {
 	if !l.budget.Take() {
-		l.reportBudgetExhausted()
+		l.telemetry.EmailRefused(ports.EmailRefusedByBudget)
+		l.reportBudgetExhausted(ctx)
 		return ErrEmailUnavailable
 	}
 	return nil
@@ -51,6 +53,7 @@ func (l *VerificationLimiter) check(ctx context.Context, conn ports.DbConnection
 			return nil, err
 		}
 		if current != nil && current.IsExhausted(limit.MaxCount) {
+			l.telemetry.EmailRefused(ports.EmailRefusedByRecipientLimit)
 			return nil, ErrEmailRecipientLimit
 		}
 	}
@@ -63,11 +66,11 @@ func (l *VerificationLimiter) record(tx ports.Transaction, windows []*entities.E
 	}
 }
 
-func (l *VerificationLimiter) reportBudgetExhausted() {
+func (l *VerificationLimiter) reportBudgetExhausted(ctx context.Context) {
 	now := l.timeProvider.Now().UnixNano()
 	last := l.budgetReportedAt.Load()
 	if now-last < int64(budgetReportInterval) || !l.budgetReportedAt.CompareAndSwap(last, now) {
 		return
 	}
-	log.Print("email service: send budget exhausted, refusing verification emails")
+	slog.ErrorContext(ctx, "send budget exhausted, refusing verification emails")
 }

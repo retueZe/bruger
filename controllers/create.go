@@ -5,7 +5,7 @@ import (
 	"bruger/pages"
 	"bruger/utils"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -45,12 +45,13 @@ func (c *CreateController) Get(w http.ResponseWriter, r *http.Request) {
 
 	result, err := c.service.Create(r.Context(), sessionId, code)
 	if err != nil {
-		log.Printf("create: %v", err)
 		message, ok := createErrorMessage(err)
 		if !ok {
-			http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+			utils.LogError(r.Context(), "opening an email link failed", "error", err)
+			renderServerError(w, r)
 			return
 		}
+		slog.InfoContext(r.Context(), "opening an email link was refused", "error", err)
 		c.renderError(w, r, message)
 		return
 	}

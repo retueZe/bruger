@@ -4,7 +4,7 @@ import (
 	"bruger/app"
 	"bruger/pages"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -40,7 +40,7 @@ func (c *EmailChangeController) Request(w http.ResponseWriter, r *http.Request) 
 		Assertion: assertion,
 		NewEmail:  strings.TrimSpace(email),
 	})
-	finishAccountChange(w, r, "change email", err)
+	finishAccountChange(w, r, "changing the email", err)
 }
 
 func (c *EmailChangeController) Confirm(w http.ResponseWriter, r *http.Request) {
@@ -64,7 +64,6 @@ func (c *EmailChangeController) Confirm(w http.ResponseWriter, r *http.Request) 
 }
 
 func (c *EmailChangeController) renderError(w http.ResponseWriter, r *http.Request, err error) {
-	log.Printf("confirm email change: %v", err)
 	props := pages.AccountMessageProps{Brand: c.brand, Title: changeEmailTitle, IsError: true}
 	switch {
 	case errors.Is(err, app.ErrEmailChangeNotFound):
@@ -81,8 +80,9 @@ func (c *EmailChangeController) renderError(w http.ResponseWriter, r *http.Reque
 		props.IsError = false
 		props.SignInLabel = signInToYourAccountButton
 	default:
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		renderAccountFailure(w, r, "confirming an email change", err)
 		return
 	}
+	slog.InfoContext(r.Context(), "confirming an email change was refused", "error", err)
 	render(w, r, http.StatusBadRequest, pages.AccountMessage(props))
 }

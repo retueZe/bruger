@@ -34,7 +34,7 @@ func (s *EmailService) Set(ctx context.Context, sessionId valueobjects.Authoriza
 	if !utils.IsEmailValid(email) {
 		return ErrEmailInvalid
 	}
-	if err := s.limiter.take(); err != nil {
+	if err := s.limiter.take(ctx); err != nil {
 		return err
 	}
 

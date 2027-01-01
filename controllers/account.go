@@ -9,7 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -66,12 +66,12 @@ func (c *AccountController) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		renderAccountFailure(w, "account", err)
+		renderAccountFailure(w, r, "loading the account page", err)
 		return
 	}
 	props, err := c.accountProps(account)
 	if err != nil {
-		renderAccountFailure(w, "account", err)
+		renderAccountFailure(w, r, "loading the account page", err)
 		return
 	}
 	render(w, r, http.StatusOK, pages.Account(props))
@@ -104,11 +104,11 @@ func (c *AccountController) Callback(w http.ResponseWriter, r *http.Request) {
 	}
 	sessionId, err := c.service.SignIn(r.Context(), code, verifier.Value)
 	if err != nil {
-		log.Printf("account callback: %v", err)
 		if !utils.IsAny(err, app.ErrAccountCodeNotFound, app.ErrAccountCodeExpired, app.ErrAccountCodeVerifierMismatch) {
-			http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+			renderAccountFailure(w, r, "signing in to the account page", err)
 			return
 		}
+		slog.InfoContext(r.Context(), "signing in to the account page was refused", "error", err)
 		c.renderSignInFailed(w, r)
 		return
 	}
@@ -133,7 +133,7 @@ func (c *AccountController) SignOut(w http.ResponseWriter, r *http.Request) {
 	clearCookie(w, accountSessionCookie)
 	if sessionId := readAccountSessionId(r); sessionId != nil {
 		if err := c.service.SignOut(r.Context(), *sessionId); err != nil {
-			renderAccountFailure(w, "account sign-out", err)
+			renderAccountFailure(w, r, "signing out of the account page", err)
 			return
 		}
 	}
@@ -163,7 +163,7 @@ func (c *AccountController) AddPasskey(w http.ResponseWriter, r *http.Request) {
 		Registration: registration,
 		Browser:      utils.BrowserName(r.UserAgent()),
 	})
-	finishAccountChange(w, r, "add passkey", err)
+	finishAccountChange(w, r, "adding a passkey", err)
 }
 
 func (c *AccountController) RemovePasskey(w http.ResponseWriter, r *http.Request) {
@@ -184,7 +184,7 @@ func (c *AccountController) RemovePasskey(w http.ResponseWriter, r *http.Request
 		CredentialId: credentialId,
 		Browser:      utils.BrowserName(r.UserAgent()),
 	})
-	finishAccountChange(w, r, "remove passkey", err)
+	finishAccountChange(w, r, "removing a passkey", err)
 }
 
 func (c *AccountController) accountProps(account *app.Account) (pages.AccountProps, error) {
@@ -326,16 +326,16 @@ func finishAccountChange(w http.ResponseWriter, r *http.Request, action string, 
 	}
 	message, ok := accountErrorMessage(err)
 	if !ok {
-		renderAccountFailure(w, action, err)
+		renderAccountFailure(w, r, action, err)
 		return
 	}
-	log.Printf("%s: %v", action, err)
+	slog.InfoContext(r.Context(), action+" was refused", "error", err)
 	renderPasskeyError(w, r, message)
 }
 
-func renderAccountFailure(w http.ResponseWriter, action string, err error) {
-	log.Printf("%s: %v", action, err)
-	http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+func renderAccountFailure(w http.ResponseWriter, r *http.Request, action string, err error) {
+	utils.LogError(r.Context(), action+" failed", "error", err)
+	renderServerError(w, r)
 }
 
 func accountErrorMessage(err error) (string, bool) {

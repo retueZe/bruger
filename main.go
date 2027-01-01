@@ -18,7 +18,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/mail"
@@ -32,6 +32,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -42,30 +43,40 @@ const (
 	emailBudgetRefill = 6 * time.Second
 	newPasskeyPeriod  = 72 * time.Hour
 	accountUndoTtl    = 7 * 24 * time.Hour
+	monitorInterval   = time.Minute
+	requestTimeout    = 20 * time.Second
+	awsRequestTimeout = 3 * time.Second // without it, requests wait for as long as the user does when KMS cannot be reached
 )
 
 func main() {
+	utils.InitLogging()
 	if len(os.Args) == 2 && os.Args[1] == "healthcheck" {
 		if err := healthcheck(); err != nil {
-			log.Fatal("healthcheck: ", err)
+			fatal("health check failed", err)
 		}
 		return
 	}
 
 	cert, err := tls.LoadX509KeyPair("cert.pem", "key.pem")
 	if err != nil {
-		log.Fatal("loading certificate error: ", err)
+		fatal("loading the certificate failed", err)
 	}
 
 	s, err := loadSettings()
 	if err != nil {
-		log.Fatal("loading settings error: ", err)
+		fatal("loading settings failed", err)
 	}
 	deps, err := newDependencies(s)
 	if err != nil {
-		log.Fatal("initializing dependencies error: ", err)
+		fatal("initializing dependencies failed", err)
 	}
 	defer deps.close()
+	if err := deps.metrics.Listen(s.metricsAddr); err != nil {
+		fatal("serving metrics failed", err)
+	}
+	ctx, stopMonitor := context.WithCancel(context.Background())
+	defer stopMonitor()
+	go monitor(ctx, app.NewMonitorService(deps.dbClient, deps.timeProvider, deps.metrics))
 
 	sv := &http.Server{
 		Addr:              s.listenAddr,
@@ -75,30 +86,51 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       120 * time.Second,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 	}
 
 	errc := make(chan error, 1)
 	go func() {
 		errc <- sv.ListenAndServeTLS("", "")
 	}()
-	log.Printf("listening on %s for %s", sv.Addr, strings.Join(cert.Leaf.DNSNames, ", "))
+	slog.Info("listening", "address", sv.Addr, "domains", cert.Leaf.DNSNames)
 
 	c := make(chan os.Signal, 1)
 	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
 
 	select {
 	case err := <-errc:
-		log.Fatal("server failed: ", err)
+		fatal("serving requests failed", err)
 	case <-c:
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := sv.Shutdown(ctx); err != nil {
-		log.Fatal("shutdown error: ", err)
+	if err := sv.Shutdown(shutdownCtx); err != nil {
+		fatal("shutting down failed", err)
 	}
 	if err := <-errc; !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal("server error: ", err)
+		fatal("serving requests failed", err)
+	}
+}
+
+func fatal(message string, err error) {
+	slog.Error(message, "error", err)
+	os.Exit(1)
+}
+
+func monitor(ctx context.Context, service *app.MonitorService) {
+	ticker := time.NewTicker(monitorInterval)
+	defer ticker.Stop()
+	for {
+		if err := service.Run(ctx); err != nil && ctx.Err() == nil {
+			slog.Error("measuring the database failed", "error", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
 }
 
@@ -148,6 +180,7 @@ func healthcheck() error {
 
 type settings struct {
 	listenAddr            string
+	metricsAddr           string
 	origin                string
 	rpId                  string
 	brandName             string
@@ -180,6 +213,7 @@ func loadSettings() (settings, error) {
 	}
 	s := settings{
 		listenAddr:            required("LISTEN_ADDR"),
+		metricsAddr:           required("METRICS_ADDR"),
 		origin:                required("ORIGIN"),
 		rpId:                  required("RP_ID"),
 		brandName:             required("BRAND_NAME"),
@@ -299,6 +333,7 @@ type dependencies struct {
 	random       ports.Random
 	timeProvider ports.TimeProvider
 	tokenSigner  ports.TokenSigner
+	metrics      *adapters.PrometheusMetrics
 	ping         func(ctx context.Context) error
 	close        func()
 }
@@ -324,11 +359,12 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("connecting to database: %w", err)
 	}
 
-	awsConfig, err := config.LoadDefaultConfig(ctx)
+	awsConfig, err := config.LoadDefaultConfig(ctx, config.WithHTTPClient(awshttp.NewBuildableClient().WithTimeout(awsRequestTimeout)))
 	if err != nil {
 		return nil, fmt.Errorf("loading AWS configuration: %w", err)
 	}
-	kmsApi := kms.NewFromConfig(awsConfig)
+	metrics := adapters.NewPrometheusMetrics()
+	kmsApi := kms.NewFromConfig(awsConfig, metrics.InstrumentKms)
 	timeProvider := adapters.NewSystemTimeProvider()
 
 	kmsClient, err := adapters.NewAwsKmsClient(kmsApi, s.kmsDataKeyId, s.kmsMacKeyId, timeProvider, adapters.DekCacheLimits{
@@ -369,12 +405,16 @@ func newDependenciesWithPool(ctx context.Context, s settings, pool *pgxpool.Pool
 		return nil, fmt.Errorf("signing with %s: signature does not verify with its public key", s.tokenActiveKeyId)
 	}
 
+	emailBudget := utils.NewTokenBucket(emailBudgetBurst, emailBudgetRefill, timeProvider.Now)
+	metrics.ReportEmailBudget(emailBudget.Available)
+
 	return &dependencies{
-		dbClient:     dbClient,
-		emailBudget:  utils.NewTokenBucket(emailBudgetBurst, emailBudgetRefill, timeProvider.Now),
+		dbClient:     metrics.InstrumentDbClient(dbClient),
+		emailBudget:  emailBudget,
 		random:       adapters.NewCryptoRandom(),
 		timeProvider: timeProvider,
 		tokenSigner:  tokenSigner,
+		metrics:      metrics,
 		ping:         pool.Ping,
 		close:        pool.Close,
 	}, nil
@@ -406,13 +446,13 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	createService := app.NewCreateService(deps.dbClient, deps.random, deps.timeProvider, 5)
 	passkeyVerifier := app.NewPasskeyVerifier(s.rpId, s.origin)
 	emailComposer := app.NewEmailComposer(s.emailFrom, s.brandName, s.origin+"/create", s.accountUrl())
-	verificationLimiter := app.NewVerificationLimiter(deps.emailBudget, deps.timeProvider, []app.EmailVerificationLimit{
+	verificationLimiter := app.NewVerificationLimiter(deps.emailBudget, deps.timeProvider, deps.metrics, []app.EmailVerificationLimit{
 		{Window: time.Hour, MaxCount: 3},
 		{Window: 24 * time.Hour, MaxCount: 10},
 	})
 	loginService := app.NewLoginService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, emailComposer, 5*time.Minute, newPasskeyPeriod)
 	emailService := app.NewEmailService(deps.dbClient, deps.random, deps.timeProvider, verificationLimiter, emailComposer)
-	tokenService := app.NewTokenService(deps.dbClient, deps.random, deps.timeProvider, deps.tokenSigner, s.origin, app.TokenLifetimes{
+	tokenService := app.NewTokenService(deps.dbClient, deps.random, deps.timeProvider, deps.tokenSigner, deps.metrics, s.origin, app.TokenLifetimes{
 		AccessToken:      10 * time.Minute,
 		IdToken:          10 * time.Minute,
 		RefreshTokenIdle: 30 * 24 * time.Hour,
@@ -424,11 +464,11 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	emailChangeService := app.NewEmailChangeService(deps.dbClient, deps.random, deps.timeProvider, passkeyVerifier, verificationLimiter, emailComposer, time.Hour, accountUndoTtl)
 	undoService := app.NewUndoService(deps.dbClient, deps.random, deps.timeProvider, emailComposer)
 
-	authorizeController := controllers.NewAuthorizeController(authorizeService, s.rpId, s.brandName)
+	authorizeController := controllers.NewAuthorizeController(authorizeService, deps.metrics, s.rpId, s.brandName)
 	createController := controllers.NewCreateController(createService, s.rpId, s.brandName)
-	passkeyController := controllers.NewPasskeyController(loginService, s.rpId)
+	passkeyController := controllers.NewPasskeyController(loginService, deps.metrics, s.rpId)
 	emailController := controllers.NewEmailController(emailService)
-	tokenController := controllers.NewTokenController(tokenService, s.brandName)
+	tokenController := controllers.NewTokenController(tokenService, deps.metrics, s.brandName)
 	revokeController := controllers.NewRevokeController(revokeService, s.brandName)
 	userinfoController := controllers.NewUserinfoController(userinfoService, s.brandName)
 	accountController := controllers.NewAccountController(accountService, s.accountClientId, s.accountRedirectUri(), s.rpId, s.brandName)
@@ -460,5 +500,6 @@ func newRouter(s settings, deps *dependencies) http.Handler {
 	handleSameOrigin("POST /account/passkeys/remove", accountController.RemovePasskey)
 	handleSameOrigin("POST /account/email", emailChangeController.Request)
 	handleSameOrigin("POST /account/undo", undoController.Post)
-	return controllers.WithRequestInfo(mux)
+	handler := controllers.WithTimeout(controllers.WithAccessLog(mux, deps.metrics.HttpRequestFinished), requestTimeout)
+	return controllers.WithRequestInfo(handler)
 }

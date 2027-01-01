@@ -5,9 +5,11 @@ import (
 	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
 	"bruger/pages"
+	"bruger/ports"
+	"bruger/utils"
 	"encoding/base64"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"slices"
@@ -22,13 +24,14 @@ const (
 var base64Url = base64.RawURLEncoding.Strict()
 
 type AuthorizeController struct {
-	service *app.AuthorizeService
-	rpId    string
-	brand   string
+	service   *app.AuthorizeService
+	telemetry ports.Telemetry
+	rpId      string
+	brand     string
 }
 
-func NewAuthorizeController(service *app.AuthorizeService, rpId string, brand string) *AuthorizeController {
-	return &AuthorizeController{service, rpId, brand}
+func NewAuthorizeController(service *app.AuthorizeService, telemetry ports.Telemetry, rpId string, brand string) *AuthorizeController {
+	return &AuthorizeController{service, telemetry, rpId, brand}
 }
 
 func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
@@ -59,26 +62,26 @@ func (c *AuthorizeController) Get(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Invalid authorization request: redirect_uri does not match the client's registered redirect URI.", http.StatusBadRequest)
 		return
 	case err != nil:
-		log.Printf("authorize prologue: %v", err)
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		utils.LogError(r.Context(), "reading the client failed", "error", err)
+		renderServerError(w, r)
 		return
 	}
 	redirectUri := client.RedirectUri
 
 	state, ok := single(query, "state")
 	if !ok {
-		redirectError(w, r, redirectUri, "", newFailure(app.AuthorizeErrorInvalidRequest, "state is repeated"))
+		c.redirectError(w, r, redirectUri, "", newFailure(app.AuthorizeErrorInvalidRequest, "state is repeated"))
 		return
 	}
 	bodyParams, failure := parseBodyParams(query, client, state)
 	if failure != nil {
-		redirectError(w, r, redirectUri, state, failure)
+		c.redirectError(w, r, redirectUri, state, failure)
 		return
 	}
 	sessionId, challenge, err := c.service.AuthorizeBody(r.Context(), bodyParams)
 	if err != nil {
-		log.Printf("authorize body: %v", err)
-		redirectError(w, r, redirectUri, state, newFailure(app.AuthorizeErrorServerError, ""))
+		utils.LogError(r.Context(), "starting a sign-in failed", "error", err)
+		c.redirectError(w, r, redirectUri, state, newFailure(app.AuthorizeErrorServerError, ""))
 		return
 	}
 
@@ -205,7 +208,7 @@ func newFailure(code error, description string) *authorizeFailure {
 	return &authorizeFailure{code, description}
 }
 
-func redirectError(w http.ResponseWriter, r *http.Request, redirectUri string, state string, f *authorizeFailure) {
+func (c *AuthorizeController) redirectError(w http.ResponseWriter, r *http.Request, redirectUri string, state string, f *authorizeFailure) {
 	query := url.Values{"error": {f.code.Error()}}
 	if f.description != "" {
 		query.Set("error_description", f.description)
@@ -215,9 +218,12 @@ func redirectError(w http.ResponseWriter, r *http.Request, redirectUri string, s
 	}
 	location, err := withQuery(redirectUri, query)
 	if err != nil {
-		log.Printf("authorize: registered redirect URI: %v", err)
-		http.Error(w, "Something went wrong. Please try again later.", http.StatusInternalServerError)
+		slog.ErrorContext(r.Context(), "parsing a registered redirect URI failed", "error", err)
+		renderServerError(w, r)
 		return
+	}
+	if !hasClientLeft(r) {
+		c.telemetry.AuthorizeRequestFailed(f.code.Error())
 	}
 	http.Redirect(w, r, location, http.StatusFound)
 }

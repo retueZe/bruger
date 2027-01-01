@@ -18,11 +18,6 @@ type CleanupResult struct {
 	AccountUndos             int64
 }
 
-func (r CleanupResult) Total() int64 {
-	return r.AuthorizationSessions + r.AuthorizationCodes + r.UserSessions + r.EmailVerificationWindows +
-		r.AccountSessions + r.EmailChanges + r.AccountUndos
-}
-
 type CleanupService struct {
 	dbClient     ports.DbClient
 	timeProvider ports.TimeProvider

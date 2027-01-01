@@ -2,8 +2,8 @@ package controllers
 
 import (
 	"bruger/app"
+	"bruger/utils"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 )
@@ -21,22 +21,22 @@ func (c *RevokeController) Post(w http.ResponseWriter, r *http.Request) {
 	setTokenHeaders(w)
 
 	if !parseForm(w, r) {
-		writeOAuthError(w, c.challenge, invalidRequest("the request body is malformed"))
+		writeOAuthError(w, r, c.challenge, invalidRequest("the request body is malformed"))
 		return
 	}
 	credentials, failure := readClientCredentials(r)
 	if failure != nil {
-		writeOAuthError(w, c.challenge, failure)
+		writeOAuthError(w, r, c.challenge, failure)
 		return
 	}
 	rawToken, failure := requiredParam(r.PostForm, "token")
 	if failure != nil {
-		writeOAuthError(w, c.challenge, failure)
+		writeOAuthError(w, r, c.challenge, failure)
 		return
 	}
 	hint, ok := single(r.PostForm, "token_type_hint")
 	if !ok {
-		writeOAuthError(w, c.challenge, invalidRequest("token_type_hint is repeated"))
+		writeOAuthError(w, r, c.challenge, invalidRequest("token_type_hint is repeated"))
 		return
 	}
 
@@ -48,12 +48,12 @@ func (c *RevokeController) Post(w http.ResponseWriter, r *http.Request) {
 	})
 	switch {
 	case errors.Is(err, app.ErrRevokeInvalidClient):
-		writeOAuthError(w, c.challenge, invalidClient())
+		writeOAuthError(w, r, c.challenge, invalidClient())
 	case errors.Is(err, app.ErrRevokeUnsupportedTokenType):
-		writeOAuthError(w, c.challenge, &oauthError{http.StatusBadRequest, "unsupported_token_type", "only refresh tokens can be revoked"})
+		writeOAuthError(w, r, c.challenge, &oauthError{http.StatusBadRequest, "unsupported_token_type", "only refresh tokens can be revoked"})
 	case err != nil:
-		log.Printf("revoke: %v", err)
-		writeOAuthError(w, c.challenge, serverError())
+		utils.LogError(r.Context(), "revoking a token failed", "error", err)
+		writeOAuthError(w, r, c.challenge, serverError())
 	default:
 		w.WriteHeader(http.StatusOK)
 	}

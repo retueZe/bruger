@@ -42,6 +42,13 @@ func (b *TokenBucket) Refund() {
 	b.tokens = min(b.capacity, b.tokens+1)
 }
 
+func (b *TokenBucket) Available() float64 {
+	b.mtx.Lock()
+	defer b.mtx.Unlock()
+	b.refill()
+	return b.tokens
+}
+
 func (b *TokenBucket) refill() {
 	now := b.now()
 	if !now.After(b.last) {

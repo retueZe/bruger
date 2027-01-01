@@ -44,7 +44,7 @@ func (s *EmailChangeService) Request(ctx context.Context, params RequestEmailCha
 	if !utils.IsEmailValid(params.NewEmail) {
 		return ErrEmailInvalid
 	}
-	if err := s.limiter.take(); err != nil {
+	if err := s.limiter.take(ctx); err != nil {
 		return err
 	}
 	err := s.dbClient.Connect(ctx, func(conn ports.DbConnection) error {
