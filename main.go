@@ -29,8 +29,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -250,7 +248,7 @@ func loadSettings() (settings, error) {
 	if s.tokenSigningKeys, err = adapters.ParseTokenSigningKeys(tokenSigningKeys); err != nil {
 		return settings{}, fmt.Errorf("TOKEN_SIGNING_KEYS: %w", err)
 	}
-	if !isDisplayText(s.brandName) {
+	if !utils.IsDisplayText(s.brandName) {
 		return settings{}, errors.New("BRAND_NAME: must be printable text without surrounding spaces")
 	}
 	from, err := mail.ParseAddress(emailFrom)
@@ -312,18 +310,6 @@ func isDomainName(name string) bool {
 			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
 				return false
 			}
-		}
-	}
-	return true
-}
-
-func isDisplayText(s string) bool {
-	if s == "" || !utf8.ValidString(s) || strings.TrimSpace(s) != s {
-		return false
-	}
-	for _, r := range s {
-		if !unicode.IsPrint(r) {
-			return false
 		}
 	}
 	return true

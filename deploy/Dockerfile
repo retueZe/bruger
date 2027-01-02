@@ -4,11 +4,12 @@ COPY go.mod go.sum ./
 RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    go generate . && CGO_ENABLED=0 go build -trimpath -o /out/ . ./cmd/cleanup ./cmd/jwks ./cmd/outboxrelay ./cmd/partitions
+    go generate . && CGO_ENABLED=0 go build -trimpath -o /out/ . ./cmd/admin ./cmd/cleanup ./cmd/jwks ./cmd/outboxrelay ./cmd/partitions
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS backend
 WORKDIR /app
 COPY --from=build /out/bruger /app/bruger
+COPY --from=build /out/admin /app/admin
 ENTRYPOINT ["/app/bruger"]
 
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS cleanup

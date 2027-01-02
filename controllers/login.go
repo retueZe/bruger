@@ -18,7 +18,7 @@ const (
 	emailNotVerifiedMessage = "Verify your email before creating a passkey."
 	rejectedPasskeyMessage  = "This passkey can't be used to sign in anymore. Use a different passkey."
 	emailChangedMessage     = "This account now uses a different email. Go back to the app and sign in again."
-	accountUndoneMessage    = "The changes to this account were undone after you started signing in. Go back to the app and sign in again."
+	accountUndoneMessage    = "All passkeys of this account were removed after you started signing in. Go back to the app and sign in again."
 	accountCreatedMessage   = "An account for this email was just created. Sign in, or open a new email link to add this device."
 )
 

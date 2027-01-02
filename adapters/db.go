@@ -283,6 +283,10 @@ func (t *ysqlTransaction) addFunc(op operation) {
 	t.ops = append(t.ops, op)
 }
 
+func (t *ysqlTransaction) Client() ports.ClientWriteRepository {
+	return clientWriteRepository{t}
+}
+
 func (t *ysqlTransaction) User() ports.UserWriteRepository {
 	return userWriteRepository{t}
 }
@@ -360,6 +364,38 @@ func (r clientReadRepository) Get(ctx context.Context, id valueobjects.ClientId)
 		}
 	}
 	return client, nil
+}
+
+type clientWriteRepository struct {
+	t *ysqlTransaction
+}
+
+func (r clientWriteRepository) Create(item *entities.Client) {
+	client := *item
+	hashedSecrets := make([][]byte, len(client.HashedSecrets))
+	for i, hashedSecret := range client.HashedSecrets {
+		hashedSecrets[i] = hashedSecret[:]
+	}
+	r.t.add(statement{
+		sql:  `INSERT INTO client (id, name, audience, hashed_secrets, redirect_uri, created_at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		args: []any{client.Id[:], client.Name, append([]string{}, client.Audience...), hashedSecrets, client.RedirectUri, client.CreatedAt},
+	})
+}
+
+func (r clientWriteRepository) AddSecret(id valueobjects.ClientId, hashedSecret valueobjects.Sha256Hash) {
+	r.t.add(statement{
+		sql:        `UPDATE client SET hashed_secrets = array_append(hashed_secrets, $2) WHERE id = $1`,
+		args:       []any{id[:], hashedSecret[:]},
+		mustAffect: true,
+	})
+}
+
+func (r clientWriteRepository) DeleteOldSecrets(id valueobjects.ClientId) {
+	r.t.add(statement{
+		sql:        `UPDATE client SET hashed_secrets = hashed_secrets[cardinality(hashed_secrets):] WHERE id = $1`,
+		args:       []any{id[:]},
+		mustAffect: true,
+	})
 }
 
 type userData struct {
@@ -1253,6 +1289,19 @@ func (r accountUndoWriteRepository) DeleteNewer(userId valueobjects.UserId, than
 	r.t.add(statement{
 		sql:  `DELETE FROM account_undo WHERE user_id = $1 AND created_at > $2`,
 		args: []any{userId[:], than},
+	})
+}
+
+func (r accountUndoWriteRepository) DeleteByEmail(userId valueobjects.UserId, email string) {
+	r.t.addFunc(func(ctx context.Context) (statement, error) {
+		mac, err := userEmailMac(ctx, r.t.kms, email)
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{
+			sql:  `DELETE FROM account_undo WHERE user_id = $1 AND email_mac = $2`,
+			args: []any{userId[:], mac},
+		}, nil
 	})
 }
 

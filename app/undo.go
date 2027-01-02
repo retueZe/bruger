@@ -53,6 +53,7 @@ func (s *UndoService) Undo(ctx context.Context, code valueobjects.RandomToken) e
 				tx.AccountUndo().Delete(undo.HashedCode, now)
 				tx.AccountUndo().DeleteNewer(undo.UserId, undo.CreatedAt)
 				tx.Credential().DeleteByUser(undo.UserId)
+				tx.AccountUndo().DeleteByEmail(undo.UserId, undo.Email) // after the passkeys, whose removal creates these links
 				tx.EmailChange().DeleteByUser(undo.UserId)
 				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
 					UserId:    undo.UserId,

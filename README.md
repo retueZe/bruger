@@ -51,12 +51,19 @@ The scripts in `tests/` act as an app. They need Bash, curl and OpenSSL.
 
 ## Connect an app
 
-The app needs a row in the `client` table. [deploy/seed.sql](deploy/seed.sql) has an example.
+```sh
+docker compose -f deploy/compose.yaml exec backend ./admin client add -name "My app" -redirect-uri https://my-app.test/callback
+```
 
-- **`id`** is 12 bytes. The app sends it as `client_id` in base64url: `local-client` becomes `bG9jYWwtY2xpZW50`.
-- **`hashed_secrets`** are SHA-256 hashes, so use long random secrets. Several can be valid at once, which lets you replace one without downtime.
-- **`redirect_uri`** has to match exactly.
-- **`audience`** lists the APIs that accept the app's access tokens.
+This prints the client ID and the client secret. Copy the secret, because it can't be shown again.
+
+- **`-name`** is what users see when they sign in.
+- **`-redirect-uri`** has to be exactly what the app sends.
+- **`-audience`** names an API that accepts the app's access tokens. It is optional, and you can repeat it.
+
+To replace a secret without downtime, run `client rotate-secret`, give the app the new secret, then run `client drop-old-secrets`.
+
+The account page is a client too, but without a secret. Every environment needs its row before the first start, as in [deploy/seed.sql](deploy/seed.sql).
 
 Everything else is in `/.well-known/openid-configuration`. What apps should know:
 
@@ -65,12 +72,36 @@ Everything else is in `/.well-known/openid-configuration`. What apps should know
 - Every sign-in asks for a passkey, so `prompt=none` always fails with `login_required`.
 - Access and ID tokens last 10 minutes. Each refresh returns a new refresh token, and the old one stops working.
 
+## Admin commands
+
+Start them in the running backend:
+
+```sh
+docker compose -f deploy/compose.yaml exec backend ./admin user show
+```
+
+With Kubernetes, use `kubectl exec -it <backend pod> -- ./admin user show`.
+
+| Command | What it does |
+|---|---|
+| `user show` | asks for an email address, then shows the account with its passkeys and recent activity |
+| `user show <account ID>` | the same for an ID, which apps know as `sub` |
+| `user reset-passkeys <account ID>` | removes all passkeys, revokes all refresh tokens and emails the owner, who then creates a new passkey |
+| `client add` | connects an app |
+| `client rotate-secret <client ID>` | creates another secret; the old ones keep working |
+| `client drop-old-secrets <client ID>` | makes every secret but the newest stop working |
+
+After a reset, reading the owner's email is enough to take over the account. So first check that `user show` fits what the person asking for it says. Apps with their own sessions stay signed in.
+
+The commands don't check who runs them. Limit who may run programs in the backend.
+
 ## Programs
 
 | Program | When it runs |
 |---|---|
 | `bruger` | always |
 | `cmd/outboxrelay` | always; sends the emails |
+| `cmd/admin` | by hand; see above |
 | `cmd/cleanup` | on a schedule; deletes expired rows |
 | `cmd/partitions` | daily, and before the first start; creates and drops the monthly partitions of `security_event` |
 | `cmd/jwks` | after every change to the signing keys; publishes the public keys to S3 |

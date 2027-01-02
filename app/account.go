@@ -60,6 +60,50 @@ type AccountEvent struct {
 	ClientName string
 }
 
+func (e AccountEvent) Title() string {
+	clientName := e.ClientName
+	if clientName == "" {
+		clientName = "an app"
+	}
+	switch e.Type {
+	case valueobjects.SecurityEventAccountCreated:
+		return "Account created"
+	case valueobjects.SecurityEventAccountChangesUndone:
+		return "Changes undone"
+	case valueobjects.SecurityEventPasskeysReset:
+		return "All passkeys removed by support"
+	case valueobjects.SecurityEventEmailChanged:
+		return "Email changed"
+	case valueobjects.SecurityEventPasskeyRegistered:
+		return "Passkey added"
+	case valueobjects.SecurityEventPasskeyDeleted:
+		return "Passkey removed"
+	case valueobjects.SecurityEventLoginSucceeded:
+		return "Signed in to " + clientName
+	case valueobjects.SecurityEventLoginRejected:
+		return "Rejected sign-in to " + clientName
+	case valueobjects.SecurityEventSessionRevoked:
+		return "Session ended in " + clientName
+	case valueobjects.SecurityEventTokenCodeReplayed:
+		return "Session ended in " + clientName + ", because its sign-in code was used twice"
+	default:
+		return "Other activity"
+	}
+}
+
+// Device is empty if the user's browser didn't send the request.
+func (e AccountEvent) Device() string {
+	switch e.Type {
+	case valueobjects.SecurityEventPasskeysReset, valueobjects.SecurityEventSessionRevoked, valueobjects.SecurityEventTokenCodeReplayed:
+		return ""
+	}
+	device := utils.BrowserName(e.UserAgent)
+	if e.Ip != "" {
+		device += ", " + e.Ip
+	}
+	return device
+}
+
 type AddPasskeyParams struct {
 	SessionId    valueobjects.AccountSessionId
 	Assertion    PasskeyAssertion
@@ -154,7 +198,7 @@ func (s *AccountService) Get(ctx context.Context, sessionId valueobjects.Account
 		if err != nil {
 			return err
 		}
-		clients := clientCache{conn, map[valueobjects.ClientId]*entities.Client{}}
+		clients := newClientCache(conn)
 		signIns, err := listSignIns(ctx, conn, clients, user.Id, credentials, now)
 		if err != nil {
 			return err
@@ -164,12 +208,9 @@ func (s *AccountService) Get(ctx context.Context, sessionId valueobjects.Account
 		if eventsErr != nil {
 			utils.LogError(ctx, "listing security events failed", "error", eventsErr)
 		}
-		change, err := conn.EmailChange().GetByUser(ctx, user.Id)
+		change, err := getPendingChange(ctx, conn, user.Id, now)
 		if err != nil {
 			return err
-		}
-		if change != nil && change.IsExpired(now) {
-			change = nil
 		}
 		account = &Account{
 			User:          user,
@@ -211,6 +252,8 @@ func (s *AccountService) AddPasskey(ctx context.Context, params AddPasskeyParams
 			}
 			emailMessage := s.emails.passkeyAdded(confirmed.user.Email, credential, params.Browser, "", now)
 			_, err = conn.Transact(ctx, func(tx ports.Transaction) {
+				// first, so that the new passkey can't escape an undo or a reset that is removing all of them
+				tx.User().EnsureEmailUnchanged(confirmed.user.Id, confirmed.user.Email, confirmed.session.CreatedAt)
 				confirmed.record(tx, s.random.GenerateChallenge(), now)
 				tx.Credential().Create(credential)
 				recordSecurityEvent(ctx, tx, s.random, entities.SecurityEvent{
@@ -330,6 +373,14 @@ func getAccountSession(ctx context.Context, conn ports.DbConnection, sessionId v
 	return session, user, nil
 }
 
+func getPendingChange(ctx context.Context, conn ports.DbConnection, userId valueobjects.UserId, now time.Time) (*entities.EmailChange, error) {
+	change, err := conn.EmailChange().GetByUser(ctx, userId)
+	if change == nil || err != nil || change.IsExpired(now) {
+		return nil, err
+	}
+	return change, nil
+}
+
 func listSignIns(ctx context.Context, conn ports.DbConnection, clients clientCache, userId valueobjects.UserId, credentials []entities.Credential, now time.Time) ([]AccountSignIn, error) {
 	sessions, err := conn.UserSession().ListLatestByUser(ctx, userId, maxListedSignIns, now)
 	if err != nil {
@@ -376,6 +427,10 @@ func listEvents(ctx context.Context, conn ports.DbConnection, clients clientCach
 type clientCache struct {
 	conn    ports.DbConnection
 	clients map[valueobjects.ClientId]*entities.Client
+}
+
+func newClientCache(conn ports.DbConnection) clientCache {
+	return clientCache{conn, map[valueobjects.ClientId]*entities.Client{}}
 }
 
 func (c clientCache) get(ctx context.Context, id valueobjects.ClientId) (*entities.Client, error) {

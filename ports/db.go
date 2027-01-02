@@ -90,6 +90,7 @@ type OutboxEventReadRepository interface {
 }
 
 type Transaction interface {
+	Client() ClientWriteRepository
 	User() UserWriteRepository
 	Credential() CredentialWriteRepository
 	UserSession() UserSessionWriteRepository
@@ -101,6 +102,12 @@ type Transaction interface {
 	AccountUndo() AccountUndoWriteRepository
 	SecurityEvent() SecurityEventWriteRepository
 	OutboxEvent() OutboxEventWriteRepository
+}
+type ClientWriteRepository interface {
+	Create(item *entities.Client)
+	AddSecret(id valueobjects.ClientId, hashedSecret valueobjects.Sha256Hash)
+	// DeleteOldSecrets keeps only the secret that was added last.
+	DeleteOldSecrets(id valueobjects.ClientId)
 }
 type UserWriteRepository interface {
 	Create(item *entities.User)
@@ -159,6 +166,7 @@ type AccountUndoWriteRepository interface {
 	Create(item *entities.AccountUndo)
 	Delete(hashedCode valueobjects.Sha256Hash, now time.Time)
 	DeleteNewer(userId valueobjects.UserId, than time.Time)
+	DeleteByEmail(userId valueobjects.UserId, email string)
 	DeleteExpired(before time.Time, limit int)
 }
 type SecurityEventWriteRepository interface {

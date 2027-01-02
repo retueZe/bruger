@@ -102,6 +102,16 @@ func (c *EmailComposer) changesUndone(to string, now time.Time) ports.EmailMessa
 	), c.accountPageButton())
 }
 
+func (c *EmailComposer) passkeysReset(to string, now time.Time) ports.EmailMessage {
+	return c.compose(to, fmt.Sprintf("All passkeys of your %s account were removed", c.brandName), []string{
+		"Our support team removed them. To sign in again, enter this address and create a new passkey.",
+		"Removed: " + formatEmailTime(now),
+		"If you didn't ask for this, do these two things right away. Until you have a new passkey, anyone who can read your email can take over your account.",
+		"1. " + secureInboxStep,
+		"2. Sign in and create a new passkey.",
+	}, c.accountPageButton())
+}
+
 func (c *EmailComposer) accountPageButton() ports.EmailButton {
 	return ports.EmailButton{Text: "Open your account page", Link: c.accountUrl}
 }

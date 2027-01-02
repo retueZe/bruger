@@ -237,46 +237,12 @@ func (c *AccountController) accountProps(account *app.Account) (pages.AccountPro
 }
 
 func describeEvent(event app.AccountEvent) pages.AccountEventProps {
-	clientName := event.ClientName
-	if clientName == "" {
-		clientName = "an app"
+	return pages.AccountEventProps{
+		At:         event.CreatedAt.UTC().Format(eventTimeFormat),
+		Title:      event.Title(),
+		Device:     event.Device(),
+		IsRejected: event.Type == valueobjects.SecurityEventLoginRejected,
 	}
-	props := pages.AccountEventProps{
-		At:     event.CreatedAt.UTC().Format(eventTimeFormat),
-		Device: utils.BrowserName(event.UserAgent),
-	}
-	if event.Ip != "" {
-		props.Device += ", " + event.Ip
-	}
-	switch event.Type {
-	case valueobjects.SecurityEventAccountCreated:
-		props.Title = "Account created"
-	case valueobjects.SecurityEventAccountChangesUndone:
-		props.Title = "Changes undone"
-	case valueobjects.SecurityEventEmailChanged:
-		props.Title = "Email changed"
-	case valueobjects.SecurityEventPasskeyRegistered:
-		props.Title = "Passkey added"
-	case valueobjects.SecurityEventPasskeyDeleted:
-		props.Title = "Passkey removed"
-	case valueobjects.SecurityEventLoginSucceeded:
-		props.Title = "Signed in to " + clientName
-	case valueobjects.SecurityEventLoginRejected:
-		props.Title = "Rejected sign-in to " + clientName
-		props.IsRejected = true
-
-	// these requests come from the app's server, so its address and browser say nothing about the user
-	case valueobjects.SecurityEventSessionRevoked:
-		props.Title = "Session ended in " + clientName
-		props.Device = ""
-	case valueobjects.SecurityEventTokenCodeReplayed:
-		props.Title = "Session ended in " + clientName + ", because its sign-in code was used twice"
-		props.Device = ""
-
-	default:
-		props.Title = "Other activity"
-	}
-	return props
 }
 
 func describePasskey(credential *entities.Credential) string {
