@@ -120,6 +120,8 @@ go generate .
 
 The Docker build does this itself.
 
+Run the unit tests with `go test ./...`. They don't need a database or any other service.
+
 | Directory | Contents |
 |---|---|
 | `domain/` | entities and value objects |
