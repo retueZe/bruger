@@ -3,6 +3,7 @@ package app
 import (
 	"bruger/domain/entities"
 	"bruger/domain/valueobjects"
+	"bruger/ports"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -163,25 +164,37 @@ func TestCreateErrors(t *testing.T) {
 	}
 }
 
-func TestCreateFailsAfterConflict(t *testing.T) {
-	t.Run("email not verified", func(t *testing.T) {
-		e := newTestEnv(t)
-		id, code, _ := e.addEmailSession("ann@bruger.test")
-		e.failWrites(1)
-		if result, err := e.createService().Create(t.Context(), id, code); err == nil {
-			t.Errorf("got %+v, want an error", result)
-		}
-	})
-	t.Run("another session", func(t *testing.T) {
-		e := newTestEnv(t)
-		_, code, session := e.addEmailSession("ann@bruger.test")
-		e.verifySession(session.HashedId)
-		otherId, _ := e.addAuthorizationSession("", nil)
-		e.failWrites(1)
-		if result, err := e.createService().Create(t.Context(), otherId, code); err == nil {
-			t.Errorf("got %+v, want an error", result)
-		}
-	})
+func TestCreateRetriesConflicts(t *testing.T) {
+	tests := []struct {
+		name             string
+		conflicts        int
+		isAnotherSession bool
+		want             error
+		wantAttempts     uint32
+	}{
+		{"verified", 4, false, nil, 0},
+		{"another session", 4, true, ErrCreateSessionsMismatch, 1},
+		{"too many conflicts", 5, false, ports.ErrTransactionOutOfRetries, 0},
+		{"another session, too many conflicts", 5, true, ports.ErrTransactionOutOfRetries, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			e := newTestEnv(t)
+			id, code, session := e.addEmailSession("ann@bruger.test")
+			if tt.isAnotherSession {
+				id, _ = e.addAuthorizationSession("", nil)
+			}
+			e.failWrites(tt.conflicts)
+			result, err := e.createService().Create(t.Context(), id, code)
+			checkError(t, err, tt.want)
+			got := e.db.authorizationSessions[session.HashedId]
+			checkEqual(t, "verified", got.IsEmailVerified(), tt.want == nil)
+			checkEqual(t, "attempts", got.EmailCodeActivationAttemptCount, tt.wantAttempts)
+			if tt.want == nil {
+				checkEqual(t, "session", result.Session, &got)
+			}
+		})
+	}
 }
 
 func TestCreateAfterUndo(t *testing.T) {
